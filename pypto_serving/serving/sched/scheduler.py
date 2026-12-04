@@ -162,6 +162,11 @@ class Request:
     group_checkpoint_boundary: int | None = None
     group_shared_prefix_boundary: int = 0
     prefix_cache_hit_tokens: int = 0
+    # Gateway/PyPTO external lease admission already pinned these exact
+    # generic-cache blocks.  Scheduler must skip a second local hash lookup.
+    external_prefix_plan: bool = False
+    external_prefix_reason: str = ""
+    external_plan_result: dict | None = None
     # Earliest valid KV position after a model skips the beginning of a
     # prefill chunk. Keep this across decode so partial pages stay unpublished.
     group_cache_valid_from: dict[str, int] = field(default_factory=dict)
@@ -312,7 +317,7 @@ class Scheduler:
             rejection = self._single_prefill_rejection(request)
             if rejection is not None:
                 raise ValueError(rejection)
-        if self.config.enable_prefix_cache:
+        if self.config.enable_prefix_cache and not request.external_prefix_plan:
             if self.kv_cache_manager.has_groups:
                 request.group_checkpoint_boundary = self.kv_cache_manager.group_prefix_cache_boundary(
                     request.num_prompt_tokens,
@@ -325,6 +330,12 @@ class Scheduler:
                 request.block_hashes = self.kv_cache_manager.compute_block_hashes(
                     request.prompt_token_ids
                 )
+        elif request.external_prefix_plan:
+            # The engine supplied the already validated full hash chain when it
+            # acquired the lease.  Keep it for publication and metrics, while
+            # preserving the pinned prefix in cached_block_ids.
+            if request.prefix_cache_hit_tokens <= 0 or not request.cached_block_ids:
+                raise ValueError("external prefix plan has no acquired blocks")
         request.status = RequestStatus.WAITING
         self.waiting.append(request)
         self.requests[request.request_id] = request
@@ -598,7 +609,7 @@ class Scheduler:
                 continue
 
             # Prefix cache lookup
-            if self.config.enable_prefix_cache:
+            if self.config.enable_prefix_cache and not request.external_prefix_plan:
                 if self.kv_cache_manager.has_groups:
                     tiering = self.kv_cache_manager.tiering
                     if tiering is not None and not tiering.prepare(
@@ -650,6 +661,15 @@ class Scheduler:
                         )
                         # Mark cached blocks as already published.
                         request.num_blocks_cached = len(cached_blocks)
+            elif request.external_prefix_plan:
+                # External admission has already acquired and pinned the
+                # prefix.  Treat it as the local cache result and allocate only
+                # the suffix below.
+                cached_blocks = [
+                    self.kv_cache_manager.blocks[block_id]
+                    for block_id in request.cached_block_ids
+                ]
+                request.num_blocks_cached = len(cached_blocks)
             else:
                 cached_blocks = []
 
@@ -1373,6 +1393,9 @@ class Scheduler:
         victim.num_blocks_cached = 0
         victim.num_group_blocks_cached = {}
         victim.prefix_cache_hit_tokens = 0
+        victim.external_prefix_plan = False
+        victim.external_prefix_reason = ""
+        victim.external_plan_result = None
         # Async: drop any optimistic placeholder so the re-queued request restarts
         # from a clean prefill state (its in-flight step's result, if any, is
         # discarded engine-side since the request left `running`).

@@ -239,6 +239,13 @@ class TokenOutput:
     token_ids: tuple[int, ...] = ()
     tool_call_deltas: tuple[ToolCallDelta, ...] = ()
     tool_calls: tuple[ParsedToolCall, ...] = ()
+    # State→KV metadata is populated only on terminal output. Keeping it out
+    # of intermediate streaming messages avoids copying prompt metadata per
+    # generated token.
+    prompt_token_ids: tuple[int, ...] = ()
+    prefix_cache_hit_tokens: int = 0
+    prefix_block_hashes: tuple[bytes, ...] = ()
+    external_plan_result: dict | None = None
 
 
 class ReplicaEngineCore:
@@ -271,6 +278,14 @@ class ReplicaEngineCore:
             num_blocks=None,
             block_size=block_size,
             enable_prefix_cache=self.config.enable_prefix_cache,
+        )
+        tokenizer_fingerprint = getattr(tokenizer, "name_or_path", "")
+        template = getattr(tokenizer, "chat_template", "") or ""
+        self.kv_cache_manager.configure_identity(
+            model_id=config.model_id or config.model_dir,
+            model_revision=str(config.executor_cls),
+            tokenizer_fingerprint=str(tokenizer_fingerprint),
+            template_fingerprint=str(template),
         )
         self._cache_tiering = None
         if runtime.kv_offload_bytes < 0:
@@ -613,6 +628,7 @@ class ReplicaEngineCore:
         prompt_token_ids: Sequence[int] | None = None,
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
+        boom_kv_plan: dict | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
         """Add a request and yield token outputs as they are generated."""
         if getattr(self, "_executor_fatal_error", None) is not None:
@@ -641,6 +657,38 @@ class ReplicaEngineCore:
 
             if request_id in self._request_contexts:
                 raise ValueError(f"request {request_id!r} is already active")
+
+            # Resolve the Gateway plan before scheduler admission.  The cache
+            # manager pins the exact local blocks and returns a partial hit on
+            # the first missing/invalid block; any miss simply falls through
+            # to the ordinary local prefix-cache lookup.
+            if boom_kv_plan is not None:
+                with profile_span(
+                    "state_kv.external_prefix_acquire",
+                    cat="state_kv",
+                    args={"prompt_tokens": len(prompt_token_ids)},
+                ):
+                    external_result = self.kv_cache_manager.acquire_external_prefix(
+                        boom_kv_plan, prompt_token_ids, request_id,
+                    )
+            else:
+                external_result = None
+            if external_result and external_result.get("accepted"):
+                request.external_prefix_plan = True
+                request.external_prefix_reason = str(external_result.get("reason", "ok"))
+                request.external_plan_result = dict(external_result)
+                request.cached_block_ids = [int(block_id) for block_id in external_result.get("block_ids", ())]
+                request.prefix_cache_hit_tokens = int(external_result.get("hit_tokens", 0))
+                request.block_hashes = list(external_result.get("block_hashes", ()))
+                request.num_computed_tokens = request.prefix_cache_hit_tokens
+                request.external_plan_result = dict(external_result)
+                # Admission already computed the complete chained hash
+                # sequence. Reuse it for manifest publication instead of
+                # hashing the full prompt a second time.
+                request.block_hashes = list(external_result.get("all_block_hashes", ()))
+            elif external_result is not None:
+                request.external_plan_result = dict(external_result)
+
             ctx = _RequestContext(
                 request=request,
                 stream=getattr(config, "stream", True),
@@ -650,6 +698,8 @@ class ReplicaEngineCore:
             try:
                 self.scheduler.add_request(request)
             except BaseException:
+                if request.cached_block_ids:
+                    self.kv_cache_manager.release_blocks_by_ids(request.cached_block_ids)
                 self._request_contexts.pop(request_id, None)
                 raise
             stat_logger = getattr(self, "_stat_logger", None)
@@ -1500,6 +1550,26 @@ class ReplicaEngineCore:
                     if req_output.finished
                     else ()
                 ),
+                prompt_token_ids=(
+                    tuple(ctx.request.prompt_token_ids)
+                    if req_output.finished
+                    else ()
+                ),
+                prefix_cache_hit_tokens=(
+                    int(ctx.request.prefix_cache_hit_tokens)
+                    if req_output.finished
+                    else 0
+                ),
+                prefix_block_hashes=(
+                    tuple(ctx.request.block_hashes)
+                    if req_output.finished
+                    else ()
+                ),
+                external_plan_result=(
+                    dict(ctx.request.external_plan_result)
+                    if req_output.finished and ctx.request.external_plan_result is not None
+                    else None
+                ),
             )
             if req_output.finished:
                 # Keep the context until the worker acknowledges its release;
@@ -1941,6 +2011,37 @@ class AsyncLLMEngine:
     def kv_cache_manager(self) -> KvCacheManager:
         return self.single_core().kv_cache_manager
 
+    def kv_capability(self) -> dict:
+        """Return the address-free cache contract for Gateway integration."""
+        return self.kv_cache_manager.capability()
+
+    def validate_kv_plan(self, plan: dict | None) -> dict:
+        return self.kv_cache_manager.validate_external_plan(plan)
+
+    def kv_events(self, *, since: int = 0, limit: int = 512) -> dict:
+        return self.kv_cache_manager.event_batch(since=since, limit=limit)
+
+    def kv_snapshot(self) -> dict:
+        return self.kv_cache_manager.cache_snapshot()
+
+    def clear_kv_cache(self) -> dict:
+        return self.kv_cache_manager.clear_prefix_cache()
+
+    def build_kv_manifest(
+        self,
+        output: TokenOutput,
+        plan_result: dict | None = None,
+        *,
+        canonical_prompt: str | None = None,
+    ) -> dict:
+        return self.kv_cache_manager.build_manifest(
+            output.prompt_token_ids,
+            prefix_cache_hit_tokens=output.prefix_cache_hit_tokens,
+            block_hashes=output.prefix_block_hashes,
+            plan_result=plan_result,
+            canonical_prompt=canonical_prompt,
+        )
+
     async def add_request(
         self,
         request_id: str,
@@ -1949,10 +2050,17 @@ class AsyncLLMEngine:
         *,
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
+        prompt_token_ids: Sequence[int] | None = None,
+        boom_kv_plan: dict | None = None,
     ) -> AsyncGenerator[TokenOutput, None]:
         arrival_monotonic = time.monotonic()
         replica_idx = self._select_replica()
-        prompt_token_ids = self._tokenize_prompt(prompt)
+        if prompt_token_ids is None:
+            prompt_token_ids = self._tokenize_prompt(prompt)
+        else:
+            prompt_token_ids = [int(token) for token in prompt_token_ids]
+            if not prompt_token_ids:
+                raise ValueError("Prompt token override produced no tokens.")
         self.metrics.start_request(
             replica_idx,
             request_id,
@@ -1983,6 +2091,8 @@ class AsyncLLMEngine:
                 request_options["output_parser_spec"] = output_parser_spec
             if constraint_spec is not None:
                 request_options["constraint_spec"] = constraint_spec
+            if boom_kv_plan is not None:
+                request_options["boom_kv_plan"] = boom_kv_plan
             outputs = core.add_request(
                 request_id,
                 prompt,

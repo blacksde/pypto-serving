@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 try:
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Query
     from fastapi.responses import JSONResponse, Response, StreamingResponse
     from pydantic import BaseModel, Field, model_serializer, model_validator
 except ImportError as e:
@@ -144,6 +144,10 @@ class ChatCompletionRequest(BaseModel):
     tools: list[ChatTool] | None = None
     tool_choice: str | dict | None = None
     parallel_tool_calls: bool = True
+    # Gateway-internal state→KV hint. It is intentionally a normal typed
+    # field rather than an arbitrary extra so the public OpenAI body remains
+    # strict while the serving endpoint can validate namespace/epoch safely.
+    boom_kv_plan: dict | None = None
 
     @model_validator(mode="after")
     def _validate_selected_token_limit(self) -> ChatCompletionRequest:
@@ -189,6 +193,9 @@ class ChatCompletionResponse(BaseModel):
     model: str
     choices: list[ChatCompletionChoice]
     usage: ResponseUsage | None = None
+    # Internal metadata consumed by Gateway and stripped before Responses
+    # output. Direct OpenAI clients may ignore this additive field.
+    boom_kv: dict | None = None
 
 
 # --- Server ---
@@ -227,6 +234,10 @@ class ServingServer:
         self.app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         self.app.add_api_route("/v1/completions", self._completions, methods=["POST"], response_model=None)
         self.app.add_api_route("/v1/chat/completions", self._chat_completions, methods=["POST"], response_model=None)
+        self.app.add_api_route("/internal/kv/capability", self._kv_capability, methods=["GET"])
+        self.app.add_api_route("/internal/kv/events", self._kv_events, methods=["GET"])
+        self.app.add_api_route("/internal/kv/snapshot", self._kv_snapshot, methods=["GET"])
+        self.app.add_api_route("/internal/kv/clear", self._kv_clear, methods=["POST"])
         if getattr(self.engine, "metrics", None) is not None:
             self.app.add_api_route("/metrics", self._metrics, methods=["GET"])
             self.app.add_api_route("/metrics/json", self._metrics_json, methods=["GET"])
@@ -250,6 +261,34 @@ class ServingServer:
             "object": "list",
             "data": [{"id": self.model_id, "object": "model", "owned_by": "pypto"}],
         })
+
+    async def _kv_capability(self) -> JSONResponse:
+        capability = getattr(self.engine, "kv_capability", None)
+        if capability is None:
+            return JSONResponse({"protocol": "boom-kv/1", "enabled": False})
+        return JSONResponse(capability())
+
+    async def _kv_events(
+        self,
+        since: int = Query(default=0, ge=0),
+        limit: int = Query(default=512, ge=1, le=2048),
+    ) -> JSONResponse:
+        events = getattr(self.engine, "kv_events", None)
+        if events is None:
+            return JSONResponse({"protocol": "boom-kv-events/1", "enabled": False})
+        return JSONResponse(events(since=since, limit=limit))
+
+    async def _kv_snapshot(self) -> JSONResponse:
+        snapshot = getattr(self.engine, "kv_snapshot", None)
+        if snapshot is None:
+            return JSONResponse({"protocol": "boom-kv-snapshot/1", "enabled": False})
+        return JSONResponse(snapshot())
+
+    async def _kv_clear(self) -> JSONResponse:
+        clear = getattr(self.engine, "clear_kv_cache", None)
+        if clear is None:
+            return JSONResponse({"enabled": False})
+        return JSONResponse(clear())
 
     async def _metrics(self) -> Response:
         return Response(
@@ -396,7 +435,7 @@ class ServingServer:
         if constraint_spec is not None:
             await self._preflight_constraint(constraint_spec)
         prompt = self._apply_chat_template(
-            request.messages,
+            self._inference_messages(request),
             request.chat_template_kwargs,
             reasoning_effort=request.reasoning_effort,
             tools=request.tools,
@@ -404,6 +443,26 @@ class ServingServer:
         config = self._resolve_generate_config(request)
 
         return prompt, config, output_parser_spec, constraint_spec
+
+    @staticmethod
+    def _inference_messages(request: ChatCompletionRequest) -> list[ChatMessage]:
+        """Use Gateway's suffix-only message view when a state lease is active.
+
+        The full message list remains available for validation, tool parsing,
+        and audit semantics.  The internal plan may carry a server-generated
+        suffix view so the model chat template is applied only to the new
+        turn; malformed or absent metadata safely falls back to full context.
+        """
+        plan = request.boom_kv_plan
+        if not isinstance(plan, dict) or plan.get("context_mode") != "suffix_messages":
+            return request.messages
+        raw = plan.get("suffix_messages")
+        if not isinstance(raw, list):
+            return request.messages
+        try:
+            return [ChatMessage.model_validate(item) for item in raw]
+        except (TypeError, ValueError):
+            return request.messages
 
     async def _chat_completions(self, request: ChatCompletionRequest) -> StreamingResponse | JSONResponse:
         request_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
@@ -426,27 +485,33 @@ class ServingServer:
                         output_parser_spec=output_parser_spec,
                         constraint_spec=constraint_spec,
                         parallel_tool_calls=request.parallel_tool_calls,
+                        boom_kv_plan=request.boom_kv_plan,
                     ),
                     media_type="text/event-stream",
                 )
 
+            prompt_token_ids = self._incremental_prompt_token_ids(prompt, request.boom_kv_plan)
             full_text = ""
             full_reasoning = ""
             tool_calls = ()
             finish_reason = ""
             usage = None
+            final_output = None
             async for output in self.engine.add_request(
                 request_id,
                 prompt,
                 config,
                 output_parser_spec=output_parser_spec,
                 **({"constraint_spec": constraint_spec} if constraint_spec else {}),
+                **({"prompt_token_ids": prompt_token_ids} if prompt_token_ids is not None else {}),
+                **({"boom_kv_plan": request.boom_kv_plan} if request.boom_kv_plan is not None else {}),
             ):
                 if output.text:
                     full_text = output.text
                 if output.reasoning:
                     full_reasoning = output.reasoning
                 if output.finished:
+                    final_output = output
                     finish_reason = self._chat_finish_reason(output)
                     tool_calls = output.tool_calls if request.parallel_tool_calls else output.tool_calls[:1]
                     usage = ResponseUsage(
@@ -473,6 +538,13 @@ class ServingServer:
                     finish_reason=finish_reason,
                 )],
                 usage=usage,
+                boom_kv=(self.engine.build_kv_manifest(
+                    final_output,
+                    final_output.external_plan_result,
+                    canonical_prompt=prompt,
+                )
+                         if final_output is not None and hasattr(self.engine, "build_kv_manifest")
+                         else None),
             )
             return JSONResponse(response.model_dump())
 
@@ -528,6 +600,7 @@ class ServingServer:
         output_parser_spec: OutputParserSpec | None = None,
         constraint_spec: ConstraintSpec | None = None,
         parallel_tool_calls: bool = True,
+        boom_kv_plan: dict | None = None,
     ):
         # Once SSE headers have been sent, request-local parser failures must be
         # reported in the stream. Cancellation still propagates to engine cleanup.
@@ -535,6 +608,7 @@ class ServingServer:
             request_id, prompt, config, model, output_parser_spec=output_parser_spec,
             constraint_spec=constraint_spec,
             parallel_tool_calls=parallel_tool_calls,
+            boom_kv_plan=boom_kv_plan,
         )
         try:
             async with contextlib.aclosing(chunks):
@@ -555,16 +629,21 @@ class ServingServer:
         output_parser_spec: OutputParserSpec | None,
         constraint_spec: ConstraintSpec | None,
         parallel_tool_calls: bool,
+        boom_kv_plan: dict | None,
     ):
         with profile_span("http.stream_chat_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
             prev_reasoning = ""
+            prompt_token_ids = self._incremental_prompt_token_ids(prompt, boom_kv_plan)
             outputs = self.engine.add_request(
                 request_id,
                 prompt,
                 config,
                 output_parser_spec=output_parser_spec,
                 **({"constraint_spec": constraint_spec} if constraint_spec else {}),
+                **({"prompt_token_ids": prompt_token_ids}
+                   if prompt_token_ids is not None else {}),
+                **({"boom_kv_plan": boom_kv_plan} if boom_kv_plan is not None else {}),
             )
             async with contextlib.aclosing(outputs):
                 async for output in outputs:
@@ -611,6 +690,11 @@ class ServingServer:
                                 completion_tokens=output.completion_tokens,
                                 total_tokens=output.prompt_tokens + output.completion_tokens,
                             ),
+                            boom_kv=(self.engine.build_kv_manifest(
+                                output,
+                                output.external_plan_result,
+                                canonical_prompt=prompt,
+                            ) if hasattr(self.engine, "build_kv_manifest") else None),
                         )
                         yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
                         profile_instant(
@@ -620,6 +704,44 @@ class ServingServer:
                         )
                         yield "data: [DONE]\n\n"
                         break
+
+    def _incremental_prompt_token_ids(self, prompt: str, plan: dict | None) -> list[int] | None:
+        """Reuse a stored prompt token prefix and tokenize only its suffix.
+
+        A plan is an optimization hint. Any malformed, stale, or non-prefix
+        manifest returns ``None`` so the engine takes its normal full-tokenize
+        path. Qwen3's canonical chat delimiters are append-safe; the flag is
+        persisted in the manifest so other templates can opt out.
+        """
+        if not isinstance(plan, dict) or plan.get("append_safe") is not True:
+            return None
+        # Physical plan validation and block pinning happen once at engine
+        # admission.  Re-validating every block here would duplicate the
+        # prefix lookup on the hot path.  The canonical string/token boundary
+        # checks below are sufficient to decide whether suffix tokenization is
+        # semantically safe; a stale plan simply falls back to local admission.
+        canonical = plan.get("canonical_prompt")
+        previous_ids = plan.get("prompt_token_ids")
+        if not isinstance(canonical, str) or not isinstance(previous_ids, list):
+            return None
+        if len(canonical) > 2_000_000 or len(previous_ids) > 131_072:
+            return None
+        if not prompt.startswith(canonical):
+            if plan.get("context_mode") != "suffix_messages":
+                return None
+        try:
+            prefix_ids = [int(token) for token in previous_ids]
+            suffix_text = prompt if plan.get("context_mode") == "suffix_messages" else prompt[len(canonical):]
+            with profile_span(
+                "state_kv.suffix_tokenize",
+                cat="state_kv",
+                args={"prefix_tokens": len(prefix_ids), "suffix_chars": len(suffix_text)},
+            ):
+                suffix_ids = self.engine.tokenizer.encode(suffix_text)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        combined = prefix_ids + [int(token) for token in suffix_ids]
+        return combined or None
 
     @staticmethod
     def _tool_delta(delta: ToolCallDelta) -> DeltaToolCall:

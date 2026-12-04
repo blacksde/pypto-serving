@@ -11,7 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import struct
+import threading
+import uuid
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
@@ -224,6 +228,21 @@ class KvCacheManager:
         self._pools: dict[str, _CachePool] = {}
         self.block_size = block_size
         self.enable_prefix_cache = enable_prefix_cache
+        # The epoch makes every opaque handle process-local.  A serving
+        # restart therefore turns all persisted Gateway mappings into safe
+        # misses instead of risking reuse of a recycled physical block id.
+        self._runtime_epoch = uuid.uuid4().hex
+        self._worker_id = os.environ.get("PYPTO_WORKER_ID", f"worker-{os.getpid()}")
+        self._replica_id = os.environ.get("PYPTO_REPLICA_ID", self._worker_id)
+        self._cache_namespace = self._make_namespace(
+            model_id="unknown", model_revision="", tokenizer_fingerprint="",
+            template_fingerprint="", block_size=block_size,
+        )
+        self._identity: dict[str, str] = {}
+        self._event_lock = threading.Lock()
+        self._event_seq = 0
+        self._event_buffer: deque[dict] = deque(maxlen=8192)
+        self._event_dropped = 0
         self.blocks: list[KVCacheBlock] = []
         self.free_queue = FreeKVCacheBlockQueue()
         self.hash_to_block: dict[bytes, KVCacheBlock] = {}
@@ -237,6 +256,390 @@ class KvCacheManager:
         self.tiering = None
         if num_blocks is not None:
             self._init_blocks(num_blocks, block_size)
+
+    @staticmethod
+    def _make_namespace(*, model_id: str, model_revision: str,
+                        tokenizer_fingerprint: str, template_fingerprint: str,
+                        block_size: int) -> str:
+        payload = "|".join((model_id, model_revision, tokenizer_fingerprint,
+                             template_fingerprint, str(block_size)))
+        return "pypto-kv-v1/" + hashlib.sha256(payload.encode()).hexdigest()[:32]
+
+    @property
+    def runtime_epoch(self) -> str:
+        return self._runtime_epoch
+
+    @property
+    def worker_id(self) -> str:
+        return self._worker_id
+
+    @property
+    def replica_id(self) -> str:
+        return self._replica_id
+
+    @property
+    def cache_namespace(self) -> str:
+        return self._cache_namespace
+
+    def configure_identity(
+        self,
+        *,
+        model_id: str,
+        model_revision: str = "",
+        tokenizer_fingerprint: str = "",
+        template_fingerprint: str = "",
+    ) -> None:
+        """Freeze the identity dimensions used by Gateway state mappings."""
+        self._identity = {
+            "model": model_id,
+            "model_revision": model_revision,
+            "tokenizer_fingerprint": tokenizer_fingerprint,
+            "template_fingerprint": template_fingerprint,
+        }
+        self._cache_namespace = self._make_namespace(
+            model_id=model_id,
+            model_revision=model_revision,
+            tokenizer_fingerprint=tokenizer_fingerprint,
+            template_fingerprint=template_fingerprint,
+            block_size=self.block_size,
+        )
+
+    def capability(self) -> dict:
+        """Return the address-free cache contract consumed by Gateway."""
+        groups = [
+            {
+                "name": name,
+                "token_capacity": pool.spec.spec.token_capacity,
+                "prefix_cacheable": pool.spec.prefix_cacheable,
+            }
+            for name, pool in self._group_pools.items()
+        ]
+        if not groups:
+            groups = [{"name": "default", "token_capacity": self.block_size,
+                       "prefix_cacheable": self.enable_prefix_cache}]
+        return {
+            "protocol": "boom-kv/1",
+            **self._identity,
+            "cache_namespace": self.cache_namespace,
+            "hash_algorithm": "pypto-chained-sha256-v1",
+            "block_size": self.block_size,
+            "groups": groups,
+            "worker_id": self.worker_id,
+            "replica_id": self.replica_id,
+            "runtime_epoch": self.runtime_epoch,
+        }
+
+    def _block_handle(self, block: KVCacheBlock, block_hash: bytes) -> str:
+        return f"{self.runtime_epoch}:{block.block_id}:{block_hash.hex()[:16]}"
+
+    def _emit_event(
+        self,
+        event_type: str,
+        *,
+        group: str = "default",
+        block: KVCacheBlock | None = None,
+        block_hash: bytes | None = None,
+        token_count: int | None = None,
+    ) -> None:
+        """Append an address-free cache lifecycle event to the bounded queue."""
+        with self._event_lock:
+            self._event_seq += 1
+            event = {
+                "event_id": str(self._event_seq),
+                "type": event_type,
+                "group": group,
+            }
+            if block is not None and block_hash is not None:
+                event.update({
+                    "prefix_hash": block_hash.hex(),
+                    "block_handle": self._block_handle(block, block_hash),
+                    "token_count": int(token_count or self.block_size),
+                })
+            if len(self._event_buffer) == self._event_buffer.maxlen:
+                self._event_dropped += 1
+            self._event_buffer.append(event)
+
+    def event_batch(self, *, since: int = 0, limit: int = 512) -> dict:
+        """Return ordered lifecycle events and indicate a consumer gap."""
+        limit = max(1, min(int(limit), 2048))
+        with self._event_lock:
+            events = list(self._event_buffer)
+            first = int(events[0]["event_id"]) if events else self._event_seq + 1
+            gap = bool(events and int(since) + 1 < first)
+            selected = [event for event in events if int(event["event_id"]) > int(since)][:limit]
+            return {
+                "protocol": "boom-kv-events/1",
+                "worker_id": self.worker_id,
+                "replica_id": self.replica_id,
+                "runtime_epoch": self.runtime_epoch,
+                "cache_namespace": self.cache_namespace,
+                "events": selected,
+                "next_event_id": self._event_seq,
+                "gap": gap,
+                "dropped_events": self._event_dropped,
+            }
+
+    def cache_snapshot(self) -> dict:
+        """Return the current valid hash inventory for gap recovery."""
+        blocks = []
+        for block_hash, block in self.hash_to_block.items():
+            blocks.append({
+                "group": "default",
+                "prefix_hash": block_hash.hex(),
+                "block_handle": self._block_handle(block, block_hash),
+                "token_count": self.block_size,
+                "status": "valid",
+            })
+        for name, pool in self._group_pools.items():
+            for (partition, block_hash), block in pool.hash_to_block.items():
+                blocks.append({
+                    "group": name,
+                    "partition": partition,
+                    "prefix_hash": block_hash.hex(),
+                    "block_handle": self._block_handle(block, block_hash),
+                    "token_count": pool.spec.spec.token_capacity,
+                    "status": "valid",
+                })
+        return {
+            "protocol": "boom-kv-snapshot/1",
+            "worker_id": self.worker_id,
+            "replica_id": self.replica_id,
+            "runtime_epoch": self.runtime_epoch,
+            "cache_namespace": self.cache_namespace,
+            "blocks": blocks,
+        }
+
+    def clear_prefix_cache(self) -> dict:
+        """Invalidate all local prefix hashes and publish one clear event."""
+        with self._event_lock:
+            self._event_seq += 1
+            self._event_buffer.append({"event_id": str(self._event_seq), "type": "clear"})
+        for block in self.blocks:
+            block.block_hash = None
+        self.hash_to_block.clear()
+        for pool in self._group_pools.values():
+            pool.hash_to_block.clear()
+            for block in pool.blocks:
+                block.block_hash = None
+        if self._group_checkpoints is not None:
+            self._group_checkpoints = GroupPrefixCheckpoints()
+        return {"event_id": str(self._event_seq), "runtime_epoch": self.runtime_epoch}
+
+    def validate_external_plan(self, plan: dict | None) -> dict:
+        """Validate a Gateway plan without making it a correctness dependency.
+
+        The local prefix index remains the source of physical truth.  This
+        method verifies namespace/epoch and returns the contiguous local hit
+        count, allowing stale persisted mappings to degrade to a normal
+        prefill.  It deliberately never accepts a foreign physical address.
+        """
+        if not isinstance(plan, dict):
+            return {"accepted": False, "reason": "absent", "hit_tokens": 0}
+        if plan.get("cache_namespace") != self.cache_namespace:
+            return {"accepted": False, "reason": "namespace", "hit_tokens": 0}
+        if plan.get("runtime_epoch") != self.runtime_epoch:
+            return {"accepted": False, "reason": "epoch", "hit_tokens": 0}
+        groups = plan.get("groups")
+        if not isinstance(groups, dict):
+            return {"accepted": False, "reason": "groups", "hit_tokens": 0}
+        selected = groups.get("default")
+        if not isinstance(selected, list):
+            return {"accepted": False, "reason": "default_group", "hit_tokens": 0}
+        hit = 0
+        for index, item in enumerate(selected):
+            if not isinstance(item, dict) or item.get("block_index") != index:
+                break
+            try:
+                block_hash = bytes.fromhex(str(item["prefix_hash"]))
+            except (KeyError, ValueError):
+                break
+            if self.get_cached_block(block_hash) is None:
+                break
+            # Validation acquired a temporary request reference.  Release it
+            # immediately; scheduler admission owns the real reference.
+            block = self.hash_to_block.get(block_hash)
+            if block is not None:
+                self.release(block)
+            hit += int(item.get("token_count", self.block_size))
+        return {"accepted": True, "reason": "ok", "hit_tokens": hit}
+
+    def acquire_external_prefix(
+        self,
+        plan: dict | None,
+        prompt_token_ids: Sequence[int],
+        request_id: str,
+    ) -> dict:
+        """Atomically pin the locally resident prefix named by a Gateway plan.
+
+        ``validate_external_plan`` is intentionally a side-effect-free probe.
+        This method is the request admission boundary: it verifies the plan
+        against the prompt's chained hashes, validates opaque handles, and
+        acquires request references on the exact blocks that the scheduler will
+        send to the worker.  A partial contiguous prefix is accepted; every
+        already-pinned block is released when the plan is malformed or stale.
+
+        Grouped caches have partition and rolling-window rules that must be
+        admitted through their existing grouped allocator.  Until the grouped
+        external lease protocol is wired, those plans fall back to the normal
+        scheduler lookup rather than being treated as generic blocks.
+        """
+        if not isinstance(plan, dict):
+            return {"accepted": False, "reason": "absent", "hit_tokens": 0}
+        if self.has_groups:
+            return {"accepted": False, "reason": "grouped_external_unsupported", "hit_tokens": 0}
+        if plan.get("cache_namespace") != self.cache_namespace:
+            return {"accepted": False, "reason": "namespace", "hit_tokens": 0}
+        if plan.get("runtime_epoch") != self.runtime_epoch:
+            return {"accepted": False, "reason": "epoch", "hit_tokens": 0}
+        if not isinstance(request_id, str) or not request_id:
+            return {"accepted": False, "reason": "request_id", "hit_tokens": 0}
+        if request_id in self.request_blocks:
+            return {"accepted": False, "reason": "request_exists", "hit_tokens": 0}
+
+        groups = plan.get("groups")
+        if not isinstance(groups, dict):
+            return {"accepted": False, "reason": "groups", "hit_tokens": 0}
+        selected = groups.get("default")
+        if not isinstance(selected, list):
+            return {"accepted": False, "reason": "default_group", "hit_tokens": 0}
+
+        hashes = self.compute_block_hashes([int(token) for token in prompt_token_ids])
+        pinned: list[KVCacheBlock] = []
+        pinned_hashes: list[bytes] = []
+        miss_at: int | None = None
+        reason = "ok"
+        for index, item in enumerate(selected):
+            if not isinstance(item, dict) or item.get("block_index") != index:
+                miss_at, reason = index, "block_index"
+                break
+            if index >= len(hashes):
+                miss_at, reason = index, "prompt_boundary"
+                break
+            try:
+                block_hash = bytes.fromhex(str(item["prefix_hash"]))
+            except (KeyError, TypeError, ValueError):
+                miss_at, reason = index, "hash"
+                break
+            if block_hash != hashes[index]:
+                miss_at, reason = index, "hash_mismatch"
+                break
+            if int(item.get("token_count", self.block_size)) != self.block_size:
+                miss_at, reason = index, "partial_block"
+                break
+            block = self.hash_to_block.get(block_hash)
+            if block is None:
+                miss_at, reason = index, "block_missing"
+                break
+            handle = item.get("block_handle")
+            expected_handle = self._block_handle(block, block_hash)
+            if handle is not None and str(handle) != expected_handle:
+                miss_at, reason = index, "handle"
+                break
+            acquired = self.get_cached_block(block_hash)
+            if acquired is None:
+                miss_at, reason = index, "block_missing"
+                break
+            pinned.append(acquired)
+            pinned_hashes.append(block_hash)
+
+        if not pinned:
+            return {
+                "accepted": False,
+                "reason": reason,
+                "hit_tokens": 0,
+                "miss_at_block": miss_at if miss_at is not None else 0,
+            }
+
+        # The caller owns these references through Request.cached_block_ids.
+        # Do not put them in request_blocks: that table is reserved for model
+        # allocations and would release them a second time on cleanup.
+        hit_tokens = len(pinned) * self.block_size
+        if miss_at is not None:
+            reason = "partial"
+        return {
+            "accepted": True,
+            "reason": reason,
+            "hit_tokens": hit_tokens,
+            "accepted_prefix_tokens": hit_tokens,
+            "miss_at_block": miss_at,
+            "block_ids": [block.block_id for block in pinned],
+            "block_hashes": pinned_hashes,
+            # The admission pass already computed the complete chained hash
+            # sequence.  Carry it to manifest publication so the engine does
+            # not hash the full prompt a second time on a hit.
+            "all_block_hashes": hashes,
+            "lease_id": f"{self.runtime_epoch}:{request_id}",
+        }
+
+    def build_manifest(
+        self,
+        prompt_token_ids: Sequence[int],
+        *,
+        prefix_cache_hit_tokens: int = 0,
+        block_hashes: Sequence[bytes] = (),
+        plan_result: dict | None = None,
+        canonical_prompt: str | None = None,
+    ) -> dict:
+        """Build an address-free manifest for the completed prompt."""
+        hashes = list(block_hashes) or self.compute_block_hashes(list(prompt_token_ids))
+        blocks = []
+        for index, block_hash in enumerate(hashes):
+            block = self.hash_to_block.get(block_hash)
+            if block is None:
+                continue
+            blocks.append({
+                "group": "default",
+                "block_index": index,
+                "token_start": index * self.block_size,
+                "token_count": self.block_size,
+                "prefix_hash": block_hash.hex(),
+                "block_handle": f"{self.runtime_epoch}:{block.block_id}:{block_hash.hex()[:16]}",
+                "status": "valid",
+            })
+        # The request can be satisfied by a persisted Gateway plan even when
+        # the scheduler's local-prefix counter is zero (for example after a
+        # restart of the request context).  Publish the effective contiguous
+        # hit so the state store records the prefix that was actually reused.
+        effective_hit_tokens = max(
+            int(prefix_cache_hit_tokens),
+            int((plan_result or {}).get("hit_tokens", 0)),
+        )
+        result = {
+            "protocol": "boom-kv/1",
+            "cache_namespace": self.cache_namespace,
+            "worker_id": self.worker_id,
+            "replica_id": self.replica_id,
+            "runtime_epoch": self.runtime_epoch,
+            "hash_algorithm": "pypto-chained-sha256-v1",
+            "block_size": self.block_size,
+            "prompt_tokens": len(prompt_token_ids),
+            "prefix_cache_hit_tokens": effective_hit_tokens,
+            "blocks": blocks,
+        }
+        if canonical_prompt is not None:
+            # The prompt is the exact, server-rendered chat-template string.
+            # It lets the next continuation tokenize only the appended suffix;
+            # it is metadata, never a client supplied cache authority.
+            result["canonical_prompt"] = canonical_prompt
+            result["prompt_token_ids"] = [int(token) for token in prompt_token_ids]
+            result["append_safe"] = True
+        if plan_result is not None:
+            # ``block_hashes``/``all_block_hashes`` are internal bytes used by
+            # admission and manifest construction.  Never place them in the
+            # JSON response sidecar; exposing them also makes the streaming
+            # usage chunk fail serialization.  The address-free manifest
+            # already contains hex hashes in ``blocks``.
+            result["external_plan"] = {
+                key: value
+                for key, value in plan_result.items()
+                # Admission-only fields must never be persisted in the
+                # address-free state manifest.  ``block_ids`` are local
+                # physical indices and are valid only for this request's
+                # pin; the durable mapping is represented by block hashes
+                # and opaque handles in ``blocks`` above.
+                if key not in {"block_hashes", "all_block_hashes", "block_ids"}
+            }
+        return result
 
     @property
     def num_free_blocks(self) -> int:
@@ -371,6 +774,9 @@ class KvCacheManager:
                     self.release(allocated)
                 return None
             if block.block_hash is not None:
+                self._emit_event(
+                    "evict", block=block, block_hash=block.block_hash,
+                )
                 self.hash_to_block.pop(block.block_hash, None)
                 block.block_hash = None
             block.ref_cnt = 1
@@ -418,6 +824,7 @@ class KvCacheManager:
         if not self.enable_prefix_cache:
             return
         if block.block_hash is not None and block.block_hash in self.hash_to_block:
+            self._emit_event("evict", block=block, block_hash=block.block_hash)
             del self.hash_to_block[block.block_hash]
         block.block_hash = block_hash
         self.hash_to_block[block_hash] = block
@@ -1438,6 +1845,10 @@ class KvCacheManager:
             self._group_checkpoints.discard_page(pool, block)
         if block.block_hash is None:
             return
+        self._emit_event(
+            "evict", group=pool.spec.name, block=block,
+            block_hash=block.block_hash, token_count=pool.spec.spec.token_capacity,
+        )
         key = (partition, block.block_hash)
         if pool.hash_to_block.get(key) is block:
             del pool.hash_to_block[key]
