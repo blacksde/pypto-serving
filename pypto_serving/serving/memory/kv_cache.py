@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import struct
@@ -254,6 +255,15 @@ class KvCacheManager:
             str, tuple[tuple[bytes, str], ...]
         ] = OrderedDict()
         self._external_validation_cache_capacity = 128
+        # Parsed descriptor cache shared by different persisted states.  A
+        # linear Responses chain creates a new state id on every turn, while
+        # the block hash/handle descriptors remain identical.  Keep this
+        # cache separate from the state scoped retry cache; physical block
+        # presence, handle and pin checks still run for every request.
+        self._descriptor_validation_cache: OrderedDict[
+            tuple[int, str, str], bytes
+        ] = OrderedDict()
+        self._descriptor_validation_cache_capacity = 512
         self._group_pools: dict[str, _GroupBlockPool] = {}
         self._group_request_partitions: dict[str, int] = {}
         self._next_group_partition = 0
@@ -310,6 +320,8 @@ class KvCacheManager:
             template_fingerprint=template_fingerprint,
             block_size=self.block_size,
         )
+        self._external_validation_cache.clear()
+        self._descriptor_validation_cache.clear()
 
     def capability(self) -> dict:
         """Return the address-free cache contract consumed by Gateway."""
@@ -425,6 +437,7 @@ class KvCacheManager:
             block.block_hash = None
         self.hash_to_block.clear()
         self._external_validation_cache.clear()
+        self._descriptor_validation_cache.clear()
         for pool in self._group_pools.values():
             pool.hash_to_block.clear()
             for block in pool.blocks:
@@ -550,6 +563,7 @@ class KvCacheManager:
             if cached_validation is not None:
                 self._external_validation_cache.move_to_end(validation_cache_key)
         validation_cache_hit = cached_validation is not None
+        descriptor_cache_hit = False
         for index, item in enumerate(selected):
             if not isinstance(item, dict) or item.get("block_index") != index:
                 miss_at, reason = index, "block_index"
@@ -562,15 +576,28 @@ class KvCacheManager:
                 if cached_validation is not None and index < len(cached_validation)
                 else None
             )
-            if cached_item is not None and str(item.get("prefix_hash")) == cached_item[0].hex():
+            descriptor_hash = str(item.get("prefix_hash", ""))
+            descriptor_handle = str(item.get("block_handle", ""))
+            descriptor_key = (index, descriptor_hash, descriptor_handle)
+            parsed_descriptor_hash = self._descriptor_validation_cache.get(descriptor_key)
+            if parsed_descriptor_hash is not None:
+                self._descriptor_validation_cache.move_to_end(descriptor_key)
+                descriptor_cache_hit = True
+            if cached_item is not None and descriptor_hash == cached_item[0].hex():
                 block_hash = cached_item[0]
+            elif parsed_descriptor_hash is not None:
+                block_hash = parsed_descriptor_hash
             else:
                 try:
-                    block_hash = bytes.fromhex(str(item["prefix_hash"]))
+                    block_hash = bytes.fromhex(descriptor_hash)
                 except (KeyError, TypeError, ValueError):
                     miss_at, reason = index, "hash"
                     break
                 validation_cache_hit = False
+                self._descriptor_validation_cache[descriptor_key] = block_hash
+                self._descriptor_validation_cache.move_to_end(descriptor_key)
+                while len(self._descriptor_validation_cache) > self._descriptor_validation_cache_capacity:
+                    self._descriptor_validation_cache.popitem(last=False)
             if hashes is not None and block_hash != hashes[index]:
                 miss_at, reason = index, "hash_mismatch"
                 break
@@ -646,6 +673,7 @@ class KvCacheManager:
             # not hash the full prompt a second time on a hit.
             "all_block_hashes": hashes,
             "validation_cache_hit": validation_cache_hit,
+            "descriptor_cache_hit": descriptor_cache_hit,
             "lease_id": f"{self.runtime_epoch}:{request_id}",
         }
 
@@ -694,6 +722,11 @@ class KvCacheManager:
             "prefix_cache_hit_tokens": effective_hit_tokens,
             "blocks": blocks,
         }
+        # Compact digest lets Gateway send a plan without re-transmitting the
+        # full prefix token list.  The JSON representation is shared with the
+        # Gateway Rust implementation (compact array, SHA-256).
+        digest_payload = json.dumps([int(token) for token in prompt_token_ids], separators=(",", ":")).encode()
+        result["prompt_token_digest"] = hashlib.sha256(digest_payload).hexdigest()
         if canonical_prompt is not None:
             # The prompt is the exact, server-rendered chat-template string.
             # It lets the next continuation tokenize only the appended suffix;
@@ -715,7 +748,7 @@ class KvCacheManager:
                 # physical indices and are valid only for this request's
                 # pin; the durable mapping is represented by block hashes
                 # and opaque handles in ``blocks`` above.
-                if key not in {"block_hashes", "all_block_hashes", "block_ids", "validation_cache_hit"}
+                if key not in {"block_hashes", "all_block_hashes", "block_ids", "validation_cache_hit", "descriptor_cache_hit"}
             }
         return result
 
@@ -905,6 +938,7 @@ class KvCacheManager:
             self._emit_event("evict", block=block, block_hash=block.block_hash)
             del self.hash_to_block[block.block_hash]
             self._external_validation_cache.clear()
+            self._descriptor_validation_cache.clear()
         block.block_hash = block_hash
         self.hash_to_block[block_hash] = block
 

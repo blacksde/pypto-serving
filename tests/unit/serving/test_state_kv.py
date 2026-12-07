@@ -1,5 +1,6 @@
 import base64
 import gzip
+import hashlib
 import json
 
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
@@ -81,6 +82,34 @@ def test_external_prefix_validation_cache_reuses_manifest_parse_but_rechecks_blo
     assert second["accepted"] is True
     assert second["validation_cache_hit"] is True
     assert second["hit_tokens"] == 2
+    cache.release_blocks_by_ids(second["block_ids"])
+
+
+def test_descriptor_validation_cache_is_shared_across_state_ids():
+    cache = KvCacheManager(num_blocks=2, block_size=2, enable_prefix_cache=True)
+    cache.configure_identity(model_id="Qwen3-14B")
+    physical = cache.allocate_blocks(1)
+    assert physical is not None
+    block_hash = cache.compute_block_hashes([7, 8])[0]
+    cache.cache_block(physical[0], block_hash)
+    cache.release_blocks_by_ids([physical[0].block_id])
+    manifest = cache.build_manifest([7, 8], block_hashes=[block_hash])
+
+    def plan(state_id):
+        return {
+            "protocol": "boom-kv-plan/2",
+            "cache_namespace": manifest["cache_namespace"],
+            "runtime_epoch": manifest["runtime_epoch"],
+            "state_id": state_id,
+            "groups": {"default": manifest["blocks"]},
+        }
+
+    first = cache.acquire_external_prefix(plan("state-a"), [7, 8], "request-a")
+    assert first["descriptor_cache_hit"] is False
+    cache.release_blocks_by_ids(first["block_ids"])
+    second = cache.acquire_external_prefix(plan("state-b"), [7, 8], "request-b")
+    assert second["validation_cache_hit"] is False
+    assert second["descriptor_cache_hit"] is True
     cache.release_blocks_by_ids(second["block_ids"])
 
 
@@ -304,6 +333,28 @@ def test_server_decodes_compressed_prompt_manifest():
     }
     assert server._incremental_prompt_token_ids("suffix", retry_plan) == prefix_ids + [6]
     assert retry_plan["_manifest_decode_cache_hit"] is True
+
+
+def test_server_reuses_prompt_ids_by_digest_without_payload():
+    class _Tokenizer:
+        def encode(self, text):
+            return [len(text)] if text else []
+
+    class _Engine:
+        tokenizer = _Tokenizer()
+
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+    prefix_ids = [4, 5, 6]
+    server._remember_token_manifest(prefix_ids)
+    digest = hashlib.sha256(json.dumps(prefix_ids, separators=(",", ":")).encode()).hexdigest()
+    plan = {
+        "append_safe": True,
+        "context_mode": "suffix_messages",
+        "canonical_prompt": "ignored",
+        "prompt_token_digest": digest,
+    }
+    assert server._incremental_prompt_token_ids("suffix", plan) == prefix_ids + [6]
+    assert plan["_token_digest_cache_hit"] is True
 
 
 def test_suffix_token_ids_trim_chat_template_boundary_overlap():

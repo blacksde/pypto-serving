@@ -549,6 +549,16 @@ class ServingServer:
                         total_tokens=output.prompt_tokens + output.completion_tokens,
                     )
 
+            boom_kv_manifest = (
+                self.engine.build_kv_manifest(
+                    final_output,
+                    final_output.external_plan_result,
+                    canonical_prompt=prompt,
+                )
+                if final_output is not None and hasattr(self.engine, "build_kv_manifest")
+                else None
+            )
+            self._remember_token_manifest((boom_kv_manifest or {}).get("prompt_token_ids"))
             response = ChatCompletionResponse(
                 id=request_id,
                 object="chat.completion",
@@ -567,13 +577,7 @@ class ServingServer:
                     finish_reason=finish_reason,
                 )],
                 usage=usage,
-                boom_kv=(self.engine.build_kv_manifest(
-                    final_output,
-                    final_output.external_plan_result,
-                    canonical_prompt=prompt,
-                )
-                         if final_output is not None and hasattr(self.engine, "build_kv_manifest")
-                         else None),
+                boom_kv=boom_kv_manifest,
             )
             return JSONResponse(response.model_dump())
 
@@ -718,6 +722,12 @@ class ServingServer:
                     yield f"data: {json.dumps(chunk.model_dump())}\n\n"
 
                     if output.finished:
+                        boom_kv_manifest = self.engine.build_kv_manifest(
+                            output,
+                            output.external_plan_result,
+                            canonical_prompt=prompt,
+                        ) if hasattr(self.engine, "build_kv_manifest") else None
+                        self._remember_token_manifest((boom_kv_manifest or {}).get("prompt_token_ids"))
                         usage_chunk = ChatCompletionResponse(
                             id=request_id,
                             object="chat.completion.chunk",
@@ -729,11 +739,7 @@ class ServingServer:
                                 completion_tokens=output.completion_tokens,
                                 total_tokens=output.prompt_tokens + output.completion_tokens,
                             ),
-                            boom_kv=(self.engine.build_kv_manifest(
-                                output,
-                                output.external_plan_result,
-                                canonical_prompt=prompt,
-                            ) if hasattr(self.engine, "build_kv_manifest") else None),
+                            boom_kv=boom_kv_manifest,
                         )
                         yield f"data: {json.dumps(usage_chunk.model_dump())}\n\n"
                         profile_instant(
@@ -762,6 +768,16 @@ class ServingServer:
         canonical = plan.get("canonical_prompt")
         previous_ids = plan.get("prompt_token_ids")
         manifest_decode_hit = False
+        digest = plan.get("prompt_token_digest")
+        if not isinstance(previous_ids, list) and isinstance(digest, str) and len(digest) == 64:
+            cached_ids = self._token_manifest_cache.get("digest:" + digest)
+            if cached_ids is not None:
+                self._token_manifest_cache.move_to_end("digest:" + digest)
+                payload = json.dumps(cached_ids, separators=(",", ":")).encode()
+                if hashlib.sha256(payload).hexdigest() == digest:
+                    previous_ids = cached_ids
+                    manifest_decode_hit = True
+                    plan["_token_digest_cache_hit"] = True
         if not isinstance(previous_ids, list) and plan.get("prompt_token_ids_encoding") == "gzip+base64-json":
             encoded = plan.get("prompt_token_ids_gzip_base64")
             if not isinstance(encoded, str) or len(encoded) > 8_000_000:
@@ -794,6 +810,10 @@ class ServingServer:
             return None
         if len(canonical) > 2_000_000 or len(previous_ids) > 131_072:
             return None
+        if isinstance(digest, str) and len(digest) == 64:
+            payload = json.dumps(previous_ids, separators=(",", ":")).encode()
+            if hashlib.sha256(payload).hexdigest() != digest:
+                return None
         if not prompt.startswith(canonical):
             if plan.get("context_mode") != "suffix_messages":
                 return None
@@ -821,8 +841,21 @@ class ServingServer:
                         break
         except (TypeError, ValueError, AttributeError):
             return None
-        combined = prefix_ids + suffix_ids
+        combined = list(prefix_ids)
+        combined.extend(suffix_ids)
         return combined or None
+
+    def _remember_token_manifest(self, prompt_token_ids: list[int] | tuple[int, ...] | None) -> None:
+        """Keep completed prompt ids by digest for the next state turn."""
+        if not prompt_token_ids:
+            return
+        ids = [int(token) for token in prompt_token_ids]
+        digest = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+        key = "digest:" + digest
+        self._token_manifest_cache[key] = ids
+        self._token_manifest_cache.move_to_end(key)
+        while len(self._token_manifest_cache) > self._token_manifest_cache_capacity:
+            self._token_manifest_cache.popitem(last=False)
 
     @staticmethod
     def _tool_delta(delta: ToolCallDelta) -> DeltaToolCall:

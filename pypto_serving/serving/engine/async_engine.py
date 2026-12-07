@@ -677,7 +677,7 @@ class ReplicaEngineCore:
                 logger.info(
                     "state_kv external_prefix_acquire request_id=%s prompt_tokens=%d "
                     "duration_ms=%.3f accepted=%s reason=%s hit_tokens=%d "
-                    "validation_cache_hit=%s",
+                    "validation_cache_hit=%s descriptor_cache_hit=%s",
                     request_id,
                     len(prompt_token_ids),
                     (time.perf_counter() - external_started) * 1000.0,
@@ -685,6 +685,7 @@ class ReplicaEngineCore:
                     (external_result or {}).get("reason", "absent"),
                     int((external_result or {}).get("hit_tokens", 0)),
                     bool((external_result or {}).get("validation_cache_hit", False)),
+                    bool((external_result or {}).get("descriptor_cache_hit", False)),
                 )
             else:
                 external_result = None
@@ -2137,7 +2138,11 @@ class AsyncLLMEngine:
                 len(prompt_token_ids or ()),
             )
         else:
-            prompt_token_ids = [int(token) for token in prompt_token_ids]
+            # Server-side suffix assembly already produced an owned list of
+            # Python ints.  Reusing it avoids a second 14K-token allocation;
+            # callers providing another sequence still receive normalization.
+            if not isinstance(prompt_token_ids, list):
+                prompt_token_ids = [int(token) for token in prompt_token_ids]
             if not prompt_token_ids:
                 raise ValueError("Prompt token override produced no tokens.")
         self.metrics.start_request(
