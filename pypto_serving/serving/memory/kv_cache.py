@@ -15,7 +15,7 @@ import os
 import struct
 import threading
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
@@ -247,6 +247,13 @@ class KvCacheManager:
         self.free_queue = FreeKVCacheBlockQueue()
         self.hash_to_block: dict[bytes, KVCacheBlock] = {}
         self.request_blocks: dict[str, list[KVCacheBlock]] = {}
+        # Parsed block hashes/handles for retrying the same Gateway state
+        # plan. The physical lookup and pin still happen on every request;
+        # this cache only removes repeated hex parsing and handle formatting.
+        self._external_validation_cache: OrderedDict[
+            str, tuple[tuple[bytes, str], ...]
+        ] = OrderedDict()
+        self._external_validation_cache_capacity = 128
         self._group_pools: dict[str, _GroupBlockPool] = {}
         self._group_request_partitions: dict[str, int] = {}
         self._next_group_partition = 0
@@ -417,6 +424,7 @@ class KvCacheManager:
         for block in self.blocks:
             block.block_hash = None
         self.hash_to_block.clear()
+        self._external_validation_cache.clear()
         for pool in self._group_pools.values():
             pool.hash_to_block.clear()
             for block in pool.blocks:
@@ -503,24 +511,67 @@ class KvCacheManager:
         if not isinstance(selected, list):
             return {"accepted": False, "reason": "default_group", "hit_tokens": 0}
 
-        hashes = self.compute_block_hashes([int(token) for token in prompt_token_ids])
+        # The Gateway manifest already contains the chained hashes for the
+        # prefix it is asking us to lease.  On the suffix-message path the
+        # prompt token list is assembled from those same persisted prefix ids
+        # plus the new suffix.  Re-hashing every prefix token here duplicated
+        # the native prefix-cache work and was visible on long continuations.
+        # Validate the declared blocks through the local hash index/handles,
+        # then hash only the unleased tail.  Keep the old full verification
+        # path for plans that do not carry the server-generated suffix proof.
+        token_ids = prompt_token_ids if isinstance(prompt_token_ids, list) else list(prompt_token_ids)
+        stored_prefix_ids: list[int] | None = None
+        if isinstance(plan.get("prompt_token_ids"), list):
+            try:
+                stored_prefix_ids = [int(token) for token in plan["prompt_token_ids"]]
+            except (TypeError, ValueError):
+                stored_prefix_ids = None
+        selected_plan_is_suffix = (
+            plan.get("context_mode") == "suffix_messages"
+            and stored_prefix_ids is not None
+            and len(stored_prefix_ids) <= len(token_ids)
+            and token_ids[: len(stored_prefix_ids)] == stored_prefix_ids
+        )
+        hashes = (
+            None
+            if selected_plan_is_suffix
+            else self.compute_block_hashes([int(token) for token in token_ids])
+        )
         pinned: list[KVCacheBlock] = []
         pinned_hashes: list[bytes] = []
         miss_at: int | None = None
         reason = "ok"
+        validation_cache_key = None
+        cached_validation: tuple[tuple[bytes, str], ...] | None = None
+        state_id = plan.get("state_id")
+        if isinstance(state_id, str) and state_id:
+            validation_cache_key = f"{self.cache_namespace}:{self.runtime_epoch}:{state_id}"
+            cached_validation = self._external_validation_cache.get(validation_cache_key)
+            if cached_validation is not None:
+                self._external_validation_cache.move_to_end(validation_cache_key)
+        validation_cache_hit = cached_validation is not None
         for index, item in enumerate(selected):
             if not isinstance(item, dict) or item.get("block_index") != index:
                 miss_at, reason = index, "block_index"
                 break
-            if index >= len(hashes):
+            if index >= len(token_ids) // self.block_size:
                 miss_at, reason = index, "prompt_boundary"
                 break
-            try:
-                block_hash = bytes.fromhex(str(item["prefix_hash"]))
-            except (KeyError, TypeError, ValueError):
-                miss_at, reason = index, "hash"
-                break
-            if block_hash != hashes[index]:
+            cached_item = (
+                cached_validation[index]
+                if cached_validation is not None and index < len(cached_validation)
+                else None
+            )
+            if cached_item is not None and str(item.get("prefix_hash")) == cached_item[0].hex():
+                block_hash = cached_item[0]
+            else:
+                try:
+                    block_hash = bytes.fromhex(str(item["prefix_hash"]))
+                except (KeyError, TypeError, ValueError):
+                    miss_at, reason = index, "hash"
+                    break
+                validation_cache_hit = False
+            if hashes is not None and block_hash != hashes[index]:
                 miss_at, reason = index, "hash_mismatch"
                 break
             if int(item.get("token_count", self.block_size)) != self.block_size:
@@ -542,6 +593,16 @@ class KvCacheManager:
             pinned.append(acquired)
             pinned_hashes.append(block_hash)
 
+        if validation_cache_key is not None and pinned_hashes:
+            cached_value = tuple(
+                (block_hash, self._block_handle(block, block_hash))
+                for block_hash, block in zip(pinned_hashes, pinned)
+            )
+            self._external_validation_cache[validation_cache_key] = cached_value
+            self._external_validation_cache.move_to_end(validation_cache_key)
+            while len(self._external_validation_cache) > self._external_validation_cache_capacity:
+                self._external_validation_cache.popitem(last=False)
+
         if not pinned:
             return {
                 "accepted": False,
@@ -549,6 +610,22 @@ class KvCacheManager:
                 "hit_tokens": 0,
                 "miss_at_block": miss_at if miss_at is not None else 0,
             }
+
+        # Continue the chained hash from the last leased block.  This keeps
+        # manifest publication correct while avoiding a second pass over the
+        # stable prefix.  A partial final prompt block is intentionally not
+        # included, matching compute_block_hashes().
+        if hashes is None:
+            suffix_hashes = [
+                block_hash
+                for _, block_hash in self._iter_token_block_hashes(
+                    [int(token) for token in token_ids[len(pinned) * self.block_size :]],
+                    self.block_size,
+                    parent_hash=pinned_hashes[-1] if pinned_hashes else NONE_HASH,
+                    block_index_offset=len(pinned),
+                )
+            ]
+            hashes = pinned_hashes + suffix_hashes
 
         # The caller owns these references through Request.cached_block_ids.
         # Do not put them in request_blocks: that table is reserved for model
@@ -568,6 +645,7 @@ class KvCacheManager:
             # sequence.  Carry it to manifest publication so the engine does
             # not hash the full prompt a second time on a hit.
             "all_block_hashes": hashes,
+            "validation_cache_hit": validation_cache_hit,
             "lease_id": f"{self.runtime_epoch}:{request_id}",
         }
 
@@ -637,7 +715,7 @@ class KvCacheManager:
                 # physical indices and are valid only for this request's
                 # pin; the durable mapping is represented by block hashes
                 # and opaque handles in ``blocks`` above.
-                if key not in {"block_hashes", "all_block_hashes", "block_ids"}
+                if key not in {"block_hashes", "all_block_hashes", "block_ids", "validation_cache_hit"}
             }
         return result
 
@@ -826,6 +904,7 @@ class KvCacheManager:
         if block.block_hash is not None and block.block_hash in self.hash_to_block:
             self._emit_event("evict", block=block, block_hash=block.block_hash)
             del self.hash_to_block[block.block_hash]
+            self._external_validation_cache.clear()
         block.block_hash = block_hash
         self.hash_to_block[block_hash] = block
 
@@ -853,15 +932,20 @@ class KvCacheManager:
             self.free_queue.append(block)
 
     @staticmethod
-    def _iter_token_block_hashes(token_ids: list[int], block_size: int):
+    def _iter_token_block_hashes(
+        token_ids: list[int],
+        block_size: int,
+        *,
+        parent_hash: bytes = NONE_HASH,
+        block_index_offset: int = 0,
+    ):
         """Yield chained hashes for full ``block_size`` token chunks."""
-        parent_hash = NONE_HASH
         num_full_blocks = len(token_ids) // block_size
         for i in range(num_full_blocks):
             start = i * block_size
             block_tokens = tuple(token_ids[start : start + block_size])
             parent_hash = hash_block_tokens(parent_hash, block_tokens)
-            yield i, parent_hash
+            yield i + block_index_offset, parent_hash
 
     @staticmethod
     def _iter_eagle_token_block_hashes(token_ids: list[int], block_size: int):

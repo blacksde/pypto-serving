@@ -1,3 +1,5 @@
+import base64
+import gzip
 import json
 
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
@@ -54,6 +56,34 @@ def test_external_plan_requires_current_namespace_and_epoch():
     }
 
 
+def test_external_prefix_validation_cache_reuses_manifest_parse_but_rechecks_blocks():
+    cache = KvCacheManager(num_blocks=2, block_size=2, enable_prefix_cache=True)
+    cache.configure_identity(model_id="Qwen3-14B")
+    physical = cache.allocate_blocks(1)
+    assert physical is not None
+    block_hash = cache.compute_block_hashes([7, 8])[0]
+    cache.cache_block(physical[0], block_hash)
+    cache.release_blocks_by_ids([physical[0].block_id])
+    manifest = cache.build_manifest([7, 8], block_hashes=[block_hash])
+    plan = {
+        "protocol": "boom-kv-plan/2",
+        "cache_namespace": manifest["cache_namespace"],
+        "runtime_epoch": manifest["runtime_epoch"],
+        "state_id": "state-validation-cache",
+        "groups": {"default": manifest["blocks"]},
+    }
+    first = cache.acquire_external_prefix(plan, [7, 8], "request-first")
+    assert first["accepted"] is True
+    assert first["validation_cache_hit"] is False
+    cache.release_blocks_by_ids(first["block_ids"])
+
+    second = cache.acquire_external_prefix(plan, [7, 8], "request-second")
+    assert second["accepted"] is True
+    assert second["validation_cache_hit"] is True
+    assert second["hit_tokens"] == 2
+    cache.release_blocks_by_ids(second["block_ids"])
+
+
 def test_external_prefix_admission_pins_only_contiguous_prompt_blocks():
     cache = KvCacheManager(num_blocks=4, block_size=2, enable_prefix_cache=True)
     cache.configure_identity(model_id="Qwen3-14B")
@@ -85,6 +115,49 @@ def test_external_prefix_admission_pins_only_contiguous_prompt_blocks():
     rejected = cache.acquire_external_prefix(tampered, prompt, "request-2")
     assert rejected["accepted"] is False
     assert rejected["reason"] == "hash_mismatch"
+
+
+def test_external_suffix_plan_reuses_manifest_hashes_and_hashes_only_tail():
+    cache = KvCacheManager(num_blocks=3, block_size=2, enable_prefix_cache=True)
+    cache.configure_identity(model_id="Qwen3-14B")
+    previous_prompt = [7, 8, 9, 10]
+    current_prompt = previous_prompt + [11, 12]
+    physical = cache.allocate_blocks(2)
+    assert physical is not None
+    full_hashes = cache.compute_block_hashes(current_prompt)
+    cache.cache_block(physical[0], full_hashes[0])
+    cache.cache_block(physical[1], full_hashes[1])
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+
+    manifest = cache.build_manifest(
+        previous_prompt,
+        block_hashes=cache.compute_block_hashes(previous_prompt),
+        canonical_prompt="previous",
+    )
+    plan = {
+        "protocol": "boom-kv-plan/2",
+        "cache_namespace": manifest["cache_namespace"],
+        "runtime_epoch": manifest["runtime_epoch"],
+        "context_mode": "suffix_messages",
+        "prompt_token_ids": previous_prompt,
+        "groups": {"default": manifest["blocks"]},
+    }
+
+    original_compute = cache.compute_block_hashes
+
+    def fail_on_full_rehash(_token_ids):
+        raise AssertionError("external suffix admission must not rehash the stable prefix")
+
+    cache.compute_block_hashes = fail_on_full_rehash
+    try:
+        result = cache.acquire_external_prefix(plan, current_prompt, "request-fast")
+    finally:
+        cache.compute_block_hashes = original_compute
+
+    assert result["accepted"] is True
+    assert result["hit_tokens"] == 4
+    assert result["all_block_hashes"] == full_hashes
+    cache.release_blocks_by_ids(result["block_ids"])
 
 
 def test_scheduler_uses_external_prefix_without_second_local_lookup():
@@ -197,6 +270,62 @@ def test_manifest_carries_append_safe_prompt_tokens_and_server_uses_suffix_only(
         "prefix+suffix", manifest,
     ) == [10, 11, len("+suffix")]
     assert server._incremental_prompt_token_ids("different", manifest) is None
+
+
+def test_server_decodes_compressed_prompt_manifest():
+    class _Tokenizer:
+        def encode(self, text):
+            return [len(text)] if text else []
+
+    class _Engine:
+        tokenizer = _Tokenizer()
+
+    prefix_ids = list(range(128))
+    encoded = base64.b64encode(gzip.compress(json.dumps(prefix_ids).encode())).decode()
+    plan = {
+        "append_safe": True,
+        "context_mode": "suffix_messages",
+        "canonical_prompt": "ignored for suffix_messages",
+        "prompt_token_ids_encoding": "gzip+base64-json",
+        "prompt_token_ids_gzip_base64": encoded,
+    }
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+    assert server._incremental_prompt_token_ids("suffix", plan) == prefix_ids + [6]
+    assert plan["prompt_token_ids"] == prefix_ids
+
+    # A retry carrying the same compressed manifest reuses the decoded vector
+    # instead of repeating base64/gzip/JSON work.
+    retry_plan = {
+        "append_safe": True,
+        "context_mode": "suffix_messages",
+        "canonical_prompt": "ignored for suffix_messages",
+        "prompt_token_ids_encoding": "gzip+base64-json",
+        "prompt_token_ids_gzip_base64": encoded,
+    }
+    assert server._incremental_prompt_token_ids("suffix", retry_plan) == prefix_ids + [6]
+    assert retry_plan["_manifest_decode_cache_hit"] is True
+
+
+def test_suffix_token_ids_trim_chat_template_boundary_overlap():
+    class _Tokenizer:
+        def encode(self, text):
+            assert text == "suffix"
+            # The first three suffix tokens repeat the generation marker at
+            # the end of the persisted prompt.  They must occur once after
+            # concatenation, not twice.
+            return [7, 8, 9, 10, 11]
+
+    class _Engine:
+        tokenizer = _Tokenizer()
+
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+    plan = {
+        "append_safe": True,
+        "context_mode": "suffix_messages",
+        "canonical_prompt": "ignored for suffix_messages",
+        "prompt_token_ids": [1, 2, 7, 8, 9],
+    }
+    assert server._incremental_prompt_token_ids("suffix", plan) == [1, 2, 7, 8, 9, 10, 11]
 
 
 def test_suffix_message_plan_avoids_rendering_full_history():

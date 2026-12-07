@@ -10,13 +10,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
+import gzip
+import hashlib
 import importlib.util
 import json
 import logging
 import time
 import uuid
+from collections import OrderedDict
 from typing import Literal
 
 from pypto_serving.config.types import GenerateConfig
@@ -216,6 +220,11 @@ class ServingServer:
         self._profile_lock = asyncio.Lock()
         self._constraint_preflight_lock = asyncio.Lock()
         self._constraint_preflight_provider: XGrammarProvider | None = None
+        # Retries and repeated continuations can carry the same compressed
+        # Gateway manifest. Keep the decoded token vector so those requests
+        # avoid base64/gzip/JSON work and the associated temporary buffers.
+        self._token_manifest_cache: OrderedDict[str, list[int]] = OrderedDict()
+        self._token_manifest_cache_capacity = 64
         self._register_exception_handlers()
         self._register_routes()
 
@@ -466,7 +475,17 @@ class ServingServer:
 
     async def _chat_completions(self, request: ChatCompletionRequest) -> StreamingResponse | JSONResponse:
         request_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
+        prepare_started = time.perf_counter()
         prompt, config, output_parser_spec, constraint_spec = await self.prepare_chat(request)
+        logger.info(
+            "state_kv chat_prepare request_id=%s duration_ms=%.3f context_mode=%s "
+            "prompt_chars=%d",
+            request_id,
+            (time.perf_counter() - prepare_started) * 1000.0,
+            (request.boom_kv_plan or {}).get("context_mode", "full")
+            if isinstance(request.boom_kv_plan, dict) else "full",
+            len(prompt),
+        )
         return await self.chat_response(request_id, request, prompt, config, output_parser_spec, constraint_spec)
 
     async def chat_response(self, request_id, request, prompt, config, output_parser_spec, constraint_spec):
@@ -490,7 +509,17 @@ class ServingServer:
                     media_type="text/event-stream",
                 )
 
+            tokenize_started = time.perf_counter()
             prompt_token_ids = self._incremental_prompt_token_ids(prompt, request.boom_kv_plan)
+            logger.info(
+                "state_kv suffix_prompt_tokenize request_id=%s duration_ms=%.3f "
+                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s",
+                request_id,
+                (time.perf_counter() - tokenize_started) * 1000.0,
+                prompt_token_ids is not None,
+                len(prompt_token_ids or ()),
+                bool((request.boom_kv_plan or {}).get("_manifest_decode_cache_hit")),
+            )
             full_text = ""
             full_reasoning = ""
             tool_calls = ()
@@ -634,7 +663,17 @@ class ServingServer:
         with profile_span("http.stream_chat_completion", cat="request", args={"request_id": request_id}):
             prev_text = ""
             prev_reasoning = ""
+            tokenize_started = time.perf_counter()
             prompt_token_ids = self._incremental_prompt_token_ids(prompt, boom_kv_plan)
+            logger.info(
+                "state_kv suffix_prompt_tokenize request_id=%s duration_ms=%.3f "
+                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s",
+                request_id,
+                (time.perf_counter() - tokenize_started) * 1000.0,
+                prompt_token_ids is not None,
+                len(prompt_token_ids or ()),
+                bool((boom_kv_plan or {}).get("_manifest_decode_cache_hit")),
+            )
             outputs = self.engine.add_request(
                 request_id,
                 prompt,
@@ -722,6 +761,35 @@ class ServingServer:
         # semantically safe; a stale plan simply falls back to local admission.
         canonical = plan.get("canonical_prompt")
         previous_ids = plan.get("prompt_token_ids")
+        manifest_decode_hit = False
+        if not isinstance(previous_ids, list) and plan.get("prompt_token_ids_encoding") == "gzip+base64-json":
+            encoded = plan.get("prompt_token_ids_gzip_base64")
+            if not isinstance(encoded, str) or len(encoded) > 8_000_000:
+                return None
+            cache_key = hashlib.sha256(encoded.encode("ascii")).hexdigest()
+            cached_ids = self._token_manifest_cache.get(cache_key)
+            if cached_ids is not None:
+                self._token_manifest_cache.move_to_end(cache_key)
+                previous_ids = cached_ids
+                manifest_decode_hit = True
+            try:
+                if previous_ids is None:
+                    compressed = base64.b64decode(encoded, validate=True)
+                    raw = gzip.decompress(compressed)
+                    if len(raw) > 8_000_000:
+                        return None
+                    decoded = json.loads(raw)
+                    if not isinstance(decoded, list):
+                        return None
+                    previous_ids = [int(token) for token in decoded]
+                    self._token_manifest_cache[cache_key] = previous_ids
+                    self._token_manifest_cache.move_to_end(cache_key)
+                    while len(self._token_manifest_cache) > self._token_manifest_cache_capacity:
+                        self._token_manifest_cache.popitem(last=False)
+                plan["prompt_token_ids"] = previous_ids
+            except (ValueError, OSError, json.JSONDecodeError):
+                return None
+            plan["_manifest_decode_cache_hit"] = manifest_decode_hit
         if not isinstance(canonical, str) or not isinstance(previous_ids, list):
             return None
         if len(canonical) > 2_000_000 or len(previous_ids) > 131_072:
@@ -735,12 +803,25 @@ class ServingServer:
             with profile_span(
                 "state_kv.suffix_tokenize",
                 cat="state_kv",
-                args={"prefix_tokens": len(prefix_ids), "suffix_chars": len(suffix_text)},
+                args={"prefix_tokens": len(prefix_ids), "suffix_chars": len(suffix_text),
+                      "manifest_decode_hit": manifest_decode_hit},
             ):
-                suffix_ids = self.engine.tokenizer.encode(suffix_text)
+                suffix_ids = [int(token) for token in self.engine.tokenizer.encode(suffix_text)]
+                # Qwen3's append-safe continuation template starts with the same
+                # assistant-generation marker that terminates the persisted
+                # prefix.  Concatenating both sides would replay that marker and
+                # add three unnecessary prefill tokens.  Trim only a short,
+                # exact token overlap; the minimum length avoids dropping a
+                # legitimate one-token suffix that happens to equal the prefix
+                # tail, and all other templates continue with the old behavior.
+                max_overlap = min(8, len(prefix_ids), len(suffix_ids))
+                for overlap in range(max_overlap, 2, -1):
+                    if prefix_ids[-overlap:] == suffix_ids[:overlap]:
+                        suffix_ids = suffix_ids[overlap:]
+                        break
         except (TypeError, ValueError, AttributeError):
             return None
-        combined = prefix_ids + [int(token) for token in suffix_ids]
+        combined = prefix_ids + suffix_ids
         return combined or None
 
     @staticmethod

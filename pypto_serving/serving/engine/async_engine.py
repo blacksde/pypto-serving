@@ -218,6 +218,8 @@ class _RequestContext:
     parser_token_offset: int = 0
     parser_reasoning_parts: list[str] = field(default_factory=list)
     parser_content_parts: list[str] = field(default_factory=list)
+    prefill_logged: bool = False
+    first_token_logged: bool = False
 
 
 @dataclass
@@ -663,6 +665,7 @@ class ReplicaEngineCore:
             # the first missing/invalid block; any miss simply falls through
             # to the ordinary local prefix-cache lookup.
             if boom_kv_plan is not None:
+                external_started = time.perf_counter()
                 with profile_span(
                     "state_kv.external_prefix_acquire",
                     cat="state_kv",
@@ -671,6 +674,18 @@ class ReplicaEngineCore:
                     external_result = self.kv_cache_manager.acquire_external_prefix(
                         boom_kv_plan, prompt_token_ids, request_id,
                     )
+                logger.info(
+                    "state_kv external_prefix_acquire request_id=%s prompt_tokens=%d "
+                    "duration_ms=%.3f accepted=%s reason=%s hit_tokens=%d "
+                    "validation_cache_hit=%s",
+                    request_id,
+                    len(prompt_token_ids),
+                    (time.perf_counter() - external_started) * 1000.0,
+                    bool(external_result and external_result.get("accepted")),
+                    (external_result or {}).get("reason", "absent"),
+                    int((external_result or {}).get("hit_tokens", 0)),
+                    bool((external_result or {}).get("validation_cache_hit", False)),
+                )
             else:
                 external_result = None
             if external_result and external_result.get("accepted"):
@@ -964,6 +979,27 @@ class ReplicaEngineCore:
         if scheduler_output.is_empty:
             return False
 
+        # Keep a request-level scheduler trace for state→KV A/B comparisons.
+        # The external lease is acquired before admission, so this is the
+        # first point where we can tell whether A and B actually dispatch the
+        # same prefill chunk and start position.  This is intentionally a
+        # single compact log line per scheduled request rather than a hot-path
+        # per-token trace.
+        for scheduled in scheduler_output.scheduled_requests:
+            req = scheduled.request
+            logger.info(
+                "state_kv scheduler_dispatch request_id=%s step=%d kind=%s "
+                "computed=%d new=%d prompt=%d hit=%d external=%s",
+                req.request_id,
+                self._step_counter + 1,
+                "prefill" if scheduled.is_prefill else "decode",
+                scheduled.num_computed_tokens,
+                scheduled.num_new_tokens,
+                req.num_prompt_tokens,
+                req.prefix_cache_hit_tokens,
+                req.external_prefix_plan,
+            )
+
         finished_ids = self._pending_free_ids.copy()
         self._pending_free_ids.clear()
         requires_initial_step = any(
@@ -1030,6 +1066,7 @@ class ReplicaEngineCore:
         step_id, scheduler_output = self._batch_queue.popleft()
         getattr(self, "_initialization_steps", set()).discard(step_id)
         pending = getattr(self, "_worker_free_ids_by_step", {})
+        worker_wait_started = time.perf_counter()
         try:
             with profile_span("scheduler.wait_worker_output", cat="scheduler"):
                 raw_output = await self._get_live_result()
@@ -1041,6 +1078,18 @@ class ReplicaEngineCore:
             return False
 
         step_result = decode_result(raw_output)
+        if scheduler_output.scheduled_requests:
+            logger.info(
+                "state_kv worker_step step=%d wait_ms=%.3f prefill_tokens=%d "
+                "requests=%s",
+                step_id,
+                (time.perf_counter() - worker_wait_started) * 1000.0,
+                scheduler_output.num_prefill_tokens,
+                ",".join(
+                    f"{item.request.request_id}:{'p' if item.is_prefill else 'd'}"
+                    for item in scheduler_output.scheduled_requests
+                ),
+            )
         finished_ids = pending.pop(step_id, ())
         if step_result.step_id != step_id:
             # Should never happen: the worker is FIFO and stale results are
@@ -1392,11 +1441,32 @@ class ReplicaEngineCore:
         stat_logger = getattr(self, "_stat_logger", None)
         engine_index = getattr(self, "_engine_index", 0)
         for req_output in request_outputs:
-            if req_output.prefill_finished:
-                continue
             ctx = self._request_contexts.get(req_output.request_id)
             if ctx is None:
                 continue
+            if req_output.prefill_finished:
+                if not ctx.prefill_logged:
+                    ctx.prefill_logged = True
+                    logger.info(
+                        "request prefill_finished request_id=%s e2e_ms=%.3f "
+                        "prompt_tokens=%d prefix_cache_hit_tokens=%d",
+                        req_output.request_id,
+                        (time.time() - ctx.request.arrival_time) * 1000.0,
+                        ctx.request.num_prompt_tokens,
+                        ctx.request.prefix_cache_hit_tokens,
+                    )
+                continue
+
+            if req_output.new_token_id is not None and not ctx.first_token_logged:
+                ctx.first_token_logged = True
+                logger.info(
+                    "request first_token request_id=%s e2e_ms=%.3f "
+                    "prompt_tokens=%d prefix_cache_hit_tokens=%d",
+                    req_output.request_id,
+                    (time.time() - ctx.request.arrival_time) * 1000.0,
+                    ctx.request.num_prompt_tokens,
+                    ctx.request.prefix_cache_hit_tokens,
+                )
 
             if req_output.num_output_tokens is not None:
                 output_count = req_output.num_output_tokens
@@ -2056,7 +2126,16 @@ class AsyncLLMEngine:
         arrival_monotonic = time.monotonic()
         replica_idx = self._select_replica()
         if prompt_token_ids is None:
+            tokenize_started = time.perf_counter()
             prompt_token_ids = self._tokenize_prompt(prompt)
+            logger.info(
+                "state_kv full_prompt_tokenize request_id=%s prompt_chars=%d "
+                "duration_ms=%.3f prompt_tokens=%d",
+                request_id,
+                len(prompt),
+                (time.perf_counter() - tokenize_started) * 1000.0,
+                len(prompt_token_ids or ()),
+            )
         else:
             prompt_token_ids = [int(token) for token in prompt_token_ids]
             if not prompt_token_ids:
