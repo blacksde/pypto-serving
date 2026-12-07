@@ -513,12 +513,13 @@ class ServingServer:
             prompt_token_ids = self._incremental_prompt_token_ids(prompt, request.boom_kv_plan)
             logger.info(
                 "state_kv suffix_prompt_tokenize request_id=%s duration_ms=%.3f "
-                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s",
+                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s prompt_digest_cache_hit=%s",
                 request_id,
                 (time.perf_counter() - tokenize_started) * 1000.0,
                 prompt_token_ids is not None,
                 len(prompt_token_ids or ()),
                 bool((request.boom_kv_plan or {}).get("_manifest_decode_cache_hit")),
+                bool((request.boom_kv_plan or {}).get("_token_digest_cache_hit")),
             )
             full_text = ""
             full_reasoning = ""
@@ -671,12 +672,13 @@ class ServingServer:
             prompt_token_ids = self._incremental_prompt_token_ids(prompt, boom_kv_plan)
             logger.info(
                 "state_kv suffix_prompt_tokenize request_id=%s duration_ms=%.3f "
-                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s",
+                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s prompt_digest_cache_hit=%s",
                 request_id,
                 (time.perf_counter() - tokenize_started) * 1000.0,
                 prompt_token_ids is not None,
                 len(prompt_token_ids or ()),
                 bool((boom_kv_plan or {}).get("_manifest_decode_cache_hit")),
+                bool((boom_kv_plan or {}).get("_token_digest_cache_hit")),
             )
             outputs = self.engine.add_request(
                 request_id,
@@ -768,16 +770,16 @@ class ServingServer:
         canonical = plan.get("canonical_prompt")
         previous_ids = plan.get("prompt_token_ids")
         manifest_decode_hit = False
+        digest_cache_hit = False
         digest = plan.get("prompt_token_digest")
         if not isinstance(previous_ids, list) and isinstance(digest, str) and len(digest) == 64:
             cached_ids = self._token_manifest_cache.get("digest:" + digest)
             if cached_ids is not None:
                 self._token_manifest_cache.move_to_end("digest:" + digest)
-                payload = json.dumps(cached_ids, separators=(",", ":")).encode()
-                if hashlib.sha256(payload).hexdigest() == digest:
-                    previous_ids = cached_ids
-                    manifest_decode_hit = True
-                    plan["_token_digest_cache_hit"] = True
+                previous_ids = cached_ids
+                manifest_decode_hit = True
+                digest_cache_hit = True
+                plan["_token_digest_cache_hit"] = True
         if not isinstance(previous_ids, list) and plan.get("prompt_token_ids_encoding") == "gzip+base64-json":
             encoded = plan.get("prompt_token_ids_gzip_base64")
             if not isinstance(encoded, str) or len(encoded) > 8_000_000:
@@ -810,7 +812,7 @@ class ServingServer:
             return None
         if len(canonical) > 2_000_000 or len(previous_ids) > 131_072:
             return None
-        if isinstance(digest, str) and len(digest) == 64:
+        if isinstance(digest, str) and len(digest) == 64 and not digest_cache_hit:
             payload = json.dumps(previous_ids, separators=(",", ":")).encode()
             if hashlib.sha256(payload).hexdigest() != digest:
                 return None
@@ -818,7 +820,14 @@ class ServingServer:
             if plan.get("context_mode") != "suffix_messages":
                 return None
         try:
-            prefix_ids = [int(token) for token in previous_ids]
+            # Server-generated manifests already contain Python ints. Reuse
+            # that list during overlap checks; the final combined list below
+            # is the only prefix-sized allocation on the hot path.
+            prefix_ids = (
+                previous_ids
+                if all(isinstance(token, int) for token in previous_ids)
+                else [int(token) for token in previous_ids]
+            )
             suffix_text = prompt if plan.get("context_mode") == "suffix_messages" else prompt[len(canonical):]
             with profile_span(
                 "state_kv.suffix_tokenize",
