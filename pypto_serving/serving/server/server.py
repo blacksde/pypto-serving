@@ -779,6 +779,7 @@ class ServingServer:
                 previous_ids = cached_ids
                 manifest_decode_hit = True
                 digest_cache_hit = True
+                plan["prompt_token_ids"] = previous_ids
                 plan["_token_digest_cache_hit"] = True
         if not isinstance(previous_ids, list) and plan.get("prompt_token_ids_encoding") == "gzip+base64-json":
             encoded = plan.get("prompt_token_ids_gzip_base64")
