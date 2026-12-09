@@ -112,6 +112,10 @@ class EngineConfig:
 
     # Feature flags
     enable_prefix_cache: bool = True
+    # Keep state-owned KV references across request completion.  This is
+    # deliberately separate from prefix caching: the latter is a request
+    # lookup/index, while this flag enables the Stateful API owner lifecycle.
+    enable_state_kv: bool = False
     enable_chunk_prefill: bool = True
     # Async (pipelined) scheduling. None = auto (on). Speculative/MTP decoders
     # are supported: the scheduler optimistically reserves the upper bound of
@@ -280,6 +284,7 @@ class ReplicaEngineCore:
             num_blocks=None,
             block_size=block_size,
             enable_prefix_cache=self.config.enable_prefix_cache,
+            enable_state_kv=self.config.enable_state_kv,
         )
         tokenizer_fingerprint = getattr(tokenizer, "name_or_path", "")
         template = getattr(tokenizer, "chat_template", "") or ""
@@ -660,35 +665,142 @@ class ReplicaEngineCore:
             if request_id in self._request_contexts:
                 raise ValueError(f"request {request_id!r} is already active")
 
+            state_plan = boom_kv_plan if isinstance(boom_kv_plan, dict) else None
+            state_result = None
+            if self.kv_cache_manager.enable_state_kv and state_plan is not None:
+                raw_state_id = state_plan.get("state_id")
+                if isinstance(raw_state_id, str) and raw_state_id:
+                    state_id = raw_state_id
+                    target_state_id = state_plan.get("target_state_id", state_id)
+                    if not isinstance(target_state_id, str) or not target_state_id:
+                        target_state_id = state_id
+                    try:
+                        state_epoch = int(state_plan.get("state_epoch", 0))
+                        requested_generation = state_plan.get("state_generation")
+                        requested_generation = (
+                            int(requested_generation)
+                            if requested_generation is not None
+                            else None
+                        )
+                        self.kv_cache_manager.open_state(
+                            state_id,
+                            state_epoch=state_epoch,
+                            generation=requested_generation,
+                            policy=str(state_plan.get("kv_policy", "identity")),
+                            kv_budget_tokens=(
+                                int(state_plan["kv_budget"])
+                                if state_plan.get("kv_budget") is not None
+                                else None
+                            ),
+                        )
+                        state_prompt_hashes = self.kv_cache_manager.compute_block_hashes(
+                            list(prompt_token_ids)
+                        )
+                        state_result = self.kv_cache_manager.attach_state_request(
+                            state_id,
+                            request_id,
+                            state_epoch=state_epoch,
+                            generation=requested_generation,
+                            block_hashes=state_prompt_hashes,
+                        )
+                        request.state_id = target_state_id
+                        request.state_source_id = (
+                            state_id if target_state_id != state_id else None
+                        )
+                        request.state_epoch = state_epoch
+                        request.state_generation = (
+                            requested_generation if target_state_id == state_id else None
+                        )
+                        request.state_kv_policy = str(state_plan.get("kv_policy", "identity"))
+                    except (TypeError, ValueError, RuntimeError) as error:
+                        logger.info(
+                            "state_kv resume unavailable request_id=%s state_id=%s reason=%s",
+                            request_id,
+                            state_id,
+                            error,
+                        )
+                        state_result = None
+                    else:
+                        # Even an empty/missing source state must create the
+                        # target state on this turn so the next continuation
+                        # can resume from its published pages.
+                        request.state_id = target_state_id
+                        request.state_source_id = (
+                            state_id if target_state_id != state_id else None
+                        )
+                        request.state_epoch = state_epoch
+                        request.state_generation = (
+                            requested_generation if target_state_id == state_id else None
+                        )
+                        request.state_kv_policy = str(state_plan.get("kv_policy", "identity"))
+
             # Resolve the Gateway plan before scheduler admission.  The cache
             # manager pins the exact local blocks and returns a partial hit on
             # the first missing/invalid block; any miss simply falls through
             # to the ordinary local prefix-cache lookup.
-            if boom_kv_plan is not None:
-                external_started = time.perf_counter()
-                with profile_span(
-                    "state_kv.external_prefix_acquire",
-                    cat="state_kv",
-                    args={"prompt_tokens": len(prompt_token_ids)},
-                ):
-                    external_result = self.kv_cache_manager.acquire_external_prefix(
-                        boom_kv_plan, prompt_token_ids, request_id,
-                    )
-                logger.info(
-                    "state_kv external_prefix_acquire request_id=%s prompt_tokens=%d "
-                    "duration_ms=%.3f accepted=%s reason=%s hit_tokens=%d "
-                    "validation_cache_hit=%s descriptor_cache_hit=%s",
-                    request_id,
-                    len(prompt_token_ids),
-                    (time.perf_counter() - external_started) * 1000.0,
-                    bool(external_result and external_result.get("accepted")),
-                    (external_result or {}).get("reason", "absent"),
-                    int((external_result or {}).get("hit_tokens", 0)),
-                    bool((external_result or {}).get("validation_cache_hit", False)),
-                    bool((external_result or {}).get("descriptor_cache_hit", False)),
-                )
+            if (
+                state_result
+                and state_result.get("accepted")
+                and int(state_result.get("hit_tokens", 0)) <= len(prompt_token_ids)
+            ):
+                hit_tokens = int(state_result.get("hit_tokens", 0))
+                request.state_kv_attached = True
+                request.external_prefix_plan = True
+                request.external_prefix_reason = "state_resume"
+                request.external_plan_result = dict(state_result)
+                request.cached_block_ids = [
+                    int(block_id) for block_id in state_result.get("block_ids", ())
+                ]
+                request.prefix_cache_hit_tokens = hit_tokens
+                request.num_computed_tokens = hit_tokens
+                # The scheduler needs the complete chain to publish newly
+                # completed pages after the turn.  State resume still
+                # avoids a second physical prefix lookup.
+                request.block_hashes = state_prompt_hashes
+                state_result["all_block_hashes"] = list(request.block_hashes)
+                external_result = state_result
             else:
-                external_result = None
+                if state_result and state_result.get("accepted"):
+                    self.kv_cache_manager.detach_state_request(
+                        request_id, state_result.get("block_ids", ())
+                    )
+                    state_result = None
+                # ``boom-state-plan/1`` is the P6 state_kv comparison plan.
+                # It intentionally carries no external block manifest, so an
+                # OFF server must take the ordinary native-prefix/full-prefill
+                # path instead of accidentally reusing the legacy Gateway
+                # external lease.
+                external_plan = (
+                    boom_kv_plan
+                    if isinstance(boom_kv_plan, dict)
+                    and boom_kv_plan.get("protocol") == "boom-kv-plan/2"
+                    else None
+                )
+                if external_plan is not None:
+                    external_started = time.perf_counter()
+                    with profile_span(
+                        "state_kv.external_prefix_acquire",
+                        cat="state_kv",
+                        args={"prompt_tokens": len(prompt_token_ids)},
+                    ):
+                        external_result = self.kv_cache_manager.acquire_external_prefix(
+                            external_plan, prompt_token_ids, request_id,
+                        )
+                    logger.info(
+                        "state_kv external_prefix_acquire request_id=%s prompt_tokens=%d "
+                        "duration_ms=%.3f accepted=%s reason=%s hit_tokens=%d "
+                        "validation_cache_hit=%s descriptor_cache_hit=%s",
+                        request_id,
+                        len(prompt_token_ids),
+                        (time.perf_counter() - external_started) * 1000.0,
+                        bool(external_result and external_result.get("accepted")),
+                        (external_result or {}).get("reason", "absent"),
+                        int((external_result or {}).get("hit_tokens", 0)),
+                        bool((external_result or {}).get("validation_cache_hit", False)),
+                        bool((external_result or {}).get("descriptor_cache_hit", False)),
+                    )
+                else:
+                    external_result = None
             if external_result and external_result.get("accepted"):
                 request.external_prefix_plan = True
                 request.external_prefix_reason = str(external_result.get("reason", "ok"))
@@ -714,8 +826,16 @@ class ReplicaEngineCore:
             try:
                 self.scheduler.add_request(request)
             except BaseException:
+                if request.state_kv_attached:
+                    self.kv_cache_manager.detach_state_request(
+                        request_id, request.cached_block_ids
+                    )
+                    request.state_kv_attached = False
+                    request.cached_block_ids = []
                 if request.cached_block_ids:
                     self.kv_cache_manager.release_blocks_by_ids(request.cached_block_ids)
+                if request.allocated_block_ids:
+                    self.kv_cache_manager.release_blocks_by_ids(request.allocated_block_ids)
                 self._request_contexts.pop(request_id, None)
                 raise
             stat_logger = getattr(self, "_stat_logger", None)
@@ -2097,6 +2217,18 @@ class AsyncLLMEngine:
 
     def clear_kv_cache(self) -> dict:
         return self.kv_cache_manager.clear_prefix_cache()
+
+    def state_open(self, state_id: str, **kwargs) -> dict:
+        return self.kv_cache_manager.open_state(state_id, **kwargs)
+
+    def state_snapshot(self, state_id: str | None = None) -> dict:
+        return self.kv_cache_manager.state_snapshot(state_id)
+
+    def state_evict(self, state_id: str, **kwargs) -> dict:
+        return self.kv_cache_manager.evict_state(state_id, **kwargs)
+
+    def state_release(self, state_id: str) -> dict:
+        return self.kv_cache_manager.release_state(state_id)
 
     def build_kv_manifest(
         self,

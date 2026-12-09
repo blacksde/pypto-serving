@@ -1,0 +1,433 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. PyPTO Serving is distributed without any warranty.
+
+"""State-owned KV lifetime management.
+
+The prefix cache is an address-free, best-effort index.  This module adds the
+second ownership domain required by Stateful API serving: a state keeps a
+reference to its resident pages after the request reference is released.  The
+implementation deliberately only manages metadata and page ownership.  NPU
+compaction and sparse attention are runtime adapters that will be added after
+this lifecycle is stable.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from .kv_cache import KVCacheBlock, KvCacheManager
+
+
+class StateKVError(ValueError):
+    """Raised when a state operation would violate generation or ownership rules."""
+
+
+@dataclass(slots=True)
+class StateOwnerRef:
+    """The immutable page set owned by one state generation."""
+
+    state_id: str
+    state_epoch: int
+    generation: int
+    block_ids: tuple[int, ...]
+    logical_length: int
+    retained_positions: tuple[int, ...]
+
+
+@dataclass(slots=True)
+class StateKVEntry:
+    """Metadata for a state whose pages may survive request completion."""
+
+    state_id: str
+    state_epoch: int
+    runtime_epoch: str
+    cache_namespace: str
+    generation: int = 0
+    logical_length: int = 0
+    logical_token_digest: str = ""
+    retained_positions: tuple[int, ...] = ()
+    block_ids: tuple[int, ...] = ()
+    block_hashes: tuple[str, ...] = ()
+    status: str = "open"
+    policy: str = "identity"
+    kv_budget_tokens: int | None = None
+    owner_ref_count: int = 0
+    last_access_ns: int = field(default_factory=time.monotonic_ns)
+    request_ids: set[str] = field(default_factory=set, repr=False)
+
+    @property
+    def retained_length(self) -> int:
+        return len(self.retained_positions) if self.retained_positions else len(self.block_ids)
+
+    @property
+    def resident(self) -> bool:
+        return self.status in {"open", "resident", "parked", "compacting"} and bool(self.block_ids)
+
+    def snapshot(self) -> dict:
+        return {
+            "state_id": self.state_id,
+            "state_epoch": self.state_epoch,
+            "runtime_epoch": self.runtime_epoch,
+            "cache_namespace": self.cache_namespace,
+            "generation": self.generation,
+            "logical_length": self.logical_length,
+            "logical_token_digest": self.logical_token_digest,
+            "retained_positions": list(self.retained_positions),
+            "block_ids": list(self.block_ids),
+            "block_hashes": list(self.block_hashes),
+            "status": self.status,
+            "policy": self.policy,
+            "kv_budget_tokens": self.kv_budget_tokens,
+            "owner_ref_count": self.owner_ref_count,
+            "retained_length": self.retained_length,
+            "resident": self.resident,
+            "last_access_ns": self.last_access_ns,
+        }
+
+
+class StateKVManager:
+    """Own state-to-page mappings independently of request references.
+
+    A state operation is serialized under one lock.  Page ref-count changes
+    are delegated to :class:`KvCacheManager`, so the existing allocator keeps
+    its single free-queue invariant.  The manager currently supports a
+    contiguous page set; retained-position metadata is already represented so
+    the NPU compaction adapter can add sparse layouts without changing the
+    state protocol.
+    """
+
+    def __init__(self, cache: "KvCacheManager", *, enabled: bool = False) -> None:
+        self.cache = cache
+        self.enabled = bool(enabled)
+        self._lock = threading.RLock()
+        self._states: dict[str, StateKVEntry] = {}
+        self._request_states: dict[str, str] = {}
+
+    def _require_enabled(self) -> None:
+        if not self.enabled:
+            raise StateKVError("state_kv_disabled")
+
+    @property
+    def states(self) -> dict[str, StateKVEntry]:
+        """Return the live registry for diagnostics; callers must not mutate it."""
+        return self._states
+
+    def get(self, state_id: str) -> StateKVEntry | None:
+        with self._lock:
+            return self._states.get(state_id)
+
+    def open_state(
+        self,
+        state_id: str,
+        *,
+        state_epoch: int = 0,
+        generation: int | None = None,
+        policy: str = "identity",
+        kv_budget_tokens: int | None = None,
+    ) -> dict:
+        """Create or validate a state and return its address-free snapshot."""
+        self._require_enabled()
+        if not isinstance(state_id, str) or not state_id:
+            raise StateKVError("state_id must be a non-empty string")
+        if state_epoch < 0:
+            raise StateKVError("state_epoch must be non-negative")
+        if kv_budget_tokens is not None and kv_budget_tokens <= 0:
+            raise StateKVError("kv_budget_tokens must be positive")
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                entry = StateKVEntry(
+                    state_id=state_id,
+                    state_epoch=int(state_epoch),
+                    runtime_epoch=self.cache.runtime_epoch,
+                    cache_namespace=self.cache.cache_namespace,
+                    policy=policy,
+                    kv_budget_tokens=kv_budget_tokens,
+                )
+                self._states[state_id] = entry
+                self._emit("state_opened", entry)
+            else:
+                self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
+                if policy:
+                    entry.policy = policy
+                if kv_budget_tokens is not None:
+                    entry.kv_budget_tokens = kv_budget_tokens
+                entry.last_access_ns = time.monotonic_ns()
+            return entry.snapshot()
+
+    def attach_request(
+        self,
+        state_id: str,
+        request_id: str,
+        *,
+        state_epoch: int | None = None,
+        generation: int | None = None,
+        block_hashes: Iterable[bytes | str] | None = None,
+    ) -> dict:
+        """Acquire request refs for all resident pages of a state."""
+        self._require_enabled()
+        if not request_id:
+            raise StateKVError("request_id must be non-empty")
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                return {"accepted": False, "reason": "state_missing", "hit_tokens": 0}
+            self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
+            if entry.status in {"evicted", "released", "partial"}:
+                return {"accepted": False, "reason": entry.status, "hit_tokens": 0}
+            if not entry.block_ids:
+                return {"accepted": False, "reason": "state_empty", "hit_tokens": 0}
+            if request_id in self._request_states:
+                raise StateKVError("request_already_attached")
+            # The scheduler can resume only complete pages.  Keep a partial
+            # tail state-owned for future publication, but do not expose it as
+            # a computed prefix or start prefill in the middle of a page.
+            usable_block_count = min(
+                len(entry.block_ids),
+                entry.logical_length // self.cache.block_size,
+            )
+            if usable_block_count <= 0:
+                return {"accepted": False, "reason": "state_no_full_page", "hit_tokens": 0}
+            usable_block_ids = entry.block_ids[:usable_block_count]
+            blocks: list[KVCacheBlock] = []
+            supplied_hashes = tuple(self._hash_text(value) for value in block_hashes or ())
+            if entry.block_hashes:
+                for index, expected in enumerate(entry.block_hashes):
+                    if not expected:
+                        continue
+                    if index >= len(supplied_hashes) or supplied_hashes[index] != expected:
+                        return {
+                            "accepted": False,
+                            "reason": "prompt_proof_mismatch",
+                            "hit_tokens": 0,
+                        }
+            for block_id in usable_block_ids:
+                block = self._block(block_id)
+                if block is None or block.ref_cnt <= 0:
+                    entry.status = "partial"
+                    for pinned in blocks:
+                        self.cache.release(pinned)
+                    return {"accepted": False, "reason": "block_missing", "hit_tokens": 0}
+                self.cache._acquire_block_ref(block)
+                blocks.append(block)
+            entry.request_ids.add(request_id)
+            self._request_states[request_id] = state_id
+            entry.last_access_ns = time.monotonic_ns()
+            return {
+                "accepted": True,
+                "reason": "ok",
+                "state_id": state_id,
+                "state_epoch": entry.state_epoch,
+                "generation": entry.generation,
+                "block_ids": [block.block_id for block in blocks],
+                "hit_tokens": len(usable_block_ids) * self.cache.block_size,
+                "logical_length": entry.logical_length,
+                "retained_positions": list(entry.retained_positions),
+            }
+
+    def detach_request(self, request_id: str, block_ids: Iterable[int] = ()) -> None:
+        """Release request refs while keeping the state owner ref alive."""
+        with self._lock:
+            state_id = self._request_states.pop(request_id, None)
+            if state_id is None:
+                return
+            entry = self._states.get(state_id)
+            if entry is not None:
+                entry.request_ids.discard(request_id)
+                entry.last_access_ns = time.monotonic_ns()
+            for block_id in block_ids:
+                block = self._block(block_id)
+                if block is not None:
+                    self.cache.release(block)
+
+    def publish_turn(
+        self,
+        state_id: str,
+        block_ids: Iterable[int],
+        *,
+        logical_length: int,
+        token_ids: Iterable[int] | None = None,
+        retained_positions: Iterable[int] | None = None,
+        block_hashes: Iterable[bytes | str] | None = None,
+        state_epoch: int | None = None,
+        generation: int | None = None,
+        policy: str | None = None,
+    ) -> dict:
+        """Atomically replace the state-owned page set with a new generation."""
+        self._require_enabled()
+        if logical_length < 0:
+            raise StateKVError("logical_length must be non-negative")
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                self.open_state(state_id, state_epoch=state_epoch or 0)
+                entry = self._states[state_id]
+            self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
+            new_ids = tuple(dict.fromkeys(int(block_id) for block_id in block_ids))
+            for block_id in new_ids:
+                self._require_resident_block(block_id)
+            positions = tuple(
+                int(position)
+                for position in (
+                    retained_positions if retained_positions is not None else range(logical_length)
+                )
+            )
+            if positions and any(position < 0 or position >= logical_length for position in positions):
+                raise StateKVError("retained_positions must be within logical_length")
+            if (
+                entry.kv_budget_tokens is not None
+                and positions
+                and len(positions) > entry.kv_budget_tokens
+            ):
+                raise StateKVError("retained_positions exceed kv_budget_tokens")
+
+            old_ids = set(entry.block_ids)
+            new_id_set = set(new_ids)
+            for block_id in new_id_set - old_ids:
+                self.cache._retain_state_block(self._block(block_id))
+            for block_id in old_ids - new_id_set:
+                self.cache._release_state_block(self._block(block_id))
+
+            entry.block_ids = new_ids
+            entry.logical_length = int(logical_length)
+            entry.retained_positions = positions
+            supplied_hashes = tuple(self._hash_text(value) for value in block_hashes or ())
+            entry.block_hashes = tuple(
+                supplied_hashes[index] if index < len(supplied_hashes) else ""
+                for index in range(len(new_ids))
+            )
+            entry.logical_token_digest = self._digest(token_ids)
+            entry.generation += 1
+            entry.status = "resident" if new_ids else "open"
+            entry.owner_ref_count = len(new_ids)
+            entry.last_access_ns = time.monotonic_ns()
+            if policy:
+                entry.policy = policy
+            self._emit("state_resident", entry)
+            return entry.snapshot()
+
+    def park_state(self, state_id: str) -> dict:
+        """Mark a published state inactive without releasing its owner refs."""
+        self._require_enabled()
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                raise StateKVError("state_missing")
+            if entry.status not in {"released", "evicted", "partial"}:
+                entry.status = "parked" if entry.block_ids else "open"
+            entry.last_access_ns = time.monotonic_ns()
+            self._emit("state_parked", entry)
+            return entry.snapshot()
+
+    def evict_state(self, state_id: str, *, reason: str = "pressure") -> dict:
+        """Drop state owner refs and make the state a safe miss."""
+        self._require_enabled()
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                return {"state_id": state_id, "status": "missing"}
+            for block_id in entry.block_ids:
+                self.cache._release_state_block(self._block(block_id))
+            entry.block_ids = ()
+            entry.owner_ref_count = 0
+            entry.status = "evicted"
+            entry.generation += 1
+            entry.last_access_ns = time.monotonic_ns()
+            self._emit("state_evicted", entry, reason=reason)
+            return entry.snapshot()
+
+    def release_state(self, state_id: str) -> dict:
+        """Explicitly close a state and release all resident page refs."""
+        self._require_enabled()
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                return {"state_id": state_id, "status": "missing"}
+            for block_id in entry.block_ids:
+                self.cache._release_state_block(self._block(block_id))
+            entry.block_ids = ()
+            entry.owner_ref_count = 0
+            entry.request_ids.clear()
+            entry.status = "released"
+            entry.generation += 1
+            entry.last_access_ns = time.monotonic_ns()
+            self._emit("state_released", entry)
+            return entry.snapshot()
+
+    def snapshot(self, state_id: str | None = None) -> dict:
+        """Return address-free state metadata for diagnostics/reconciliation."""
+        with self._lock:
+            if state_id is not None:
+                entry = self._states.get(state_id)
+                return {} if entry is None else entry.snapshot()
+            return {key: value.snapshot() for key, value in self._states.items()}
+
+    def reconcile(self, snapshot: dict) -> dict:
+        """Mark local states partial when a remote snapshot proves pages missing."""
+        self._require_enabled()
+        valid_ids = set(snapshot.get("states", ())) if isinstance(snapshot, dict) else set()
+        changed = []
+        with self._lock:
+            for state_id, entry in self._states.items():
+                if state_id not in valid_ids and entry.status in {"resident", "parked"}:
+                    entry.status = "partial"
+                    changed.append(state_id)
+        return {"changed_state_ids": changed, "count": len(changed)}
+
+    def _validate_identity(
+        self,
+        entry: StateKVEntry,
+        *,
+        state_epoch: int | None,
+        generation: int | None,
+    ) -> None:
+        if entry.runtime_epoch != self.cache.runtime_epoch:
+            entry.status = "evicted"
+            raise StateKVError("runtime_epoch_mismatch")
+        if state_epoch is not None and int(state_epoch) != entry.state_epoch:
+            raise StateKVError("state_epoch_mismatch")
+        if generation is not None and int(generation) != entry.generation:
+            raise StateKVError("state_generation_mismatch")
+
+    def _block(self, block_id: int) -> "KVCacheBlock | None":
+        if block_id < 0 or block_id >= len(self.cache.blocks):
+            return None
+        return self.cache.blocks[block_id]
+
+    def _require_resident_block(self, block_id: int) -> "KVCacheBlock":
+        block = self._block(block_id)
+        if block is None or block.ref_cnt <= 0:
+            raise StateKVError(f"block {block_id} is not resident")
+        return block
+
+    @staticmethod
+    def _digest(token_ids: Iterable[int] | None) -> str:
+        if token_ids is None:
+            return ""
+        payload = ",".join(str(int(token)) for token in token_ids).encode()
+        return hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _hash_text(value: bytes | str) -> str:
+        if isinstance(value, bytes):
+            return value.hex()
+        return str(value)
+
+    def _emit(self, event_type: str, entry: StateKVEntry, **extra: object) -> None:
+        self.cache._emit_event(
+            event_type,
+            metadata={
+                "state_id": entry.state_id,
+                "state_epoch": entry.state_epoch,
+                "generation": entry.generation,
+                "status": entry.status,
+                **extra,
+            },
+        )

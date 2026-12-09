@@ -260,6 +260,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable prefix caching (default: True). Use --no-enable-prefix-caching to disable.",
     )
     parser.add_argument(
+        "--enable-state-kv",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Keep Stateful API KV pages owned across requests (default: False). "
+            "Use --no-enable-state-kv to disable."
+        ),
+    )
+    parser.add_argument(
         "--prefix-cache-retention-interval", type=int, default=8192,
         help="DSpark sparse checkpoint interval in source tokens (default: 8192; 0 disables periodic points).",
     )
@@ -397,6 +406,7 @@ def build_serving_engine_config(args: argparse.Namespace) -> EngineConfig:
         max_num_scheduled_tokens=args.max_num_batched_tokens,
         long_prefill_token_threshold=args.long_prefill_token_threshold,
         enable_prefix_cache=enable_prefix_cache,
+        enable_state_kv=args.enable_state_kv,
         enable_chunk_prefill=args.enable_chunked_prefill,
         async_scheduling=args.async_scheduling,
     )
@@ -549,6 +559,7 @@ def _build_v41_engine_config(args, model_dir, raw, devices):
         long_prefill_token_threshold=args.long_prefill_token_threshold,
         # Pipelining needs independently owned mutable snapshots and tickets.
         enable_prefix_cache=args.enable_prefix_caching,
+        enable_state_kv=args.enable_state_kv,
         async_scheduling=False,
         enable_chunk_prefill=args.enable_chunked_prefill,
     )
@@ -1055,6 +1066,7 @@ def run_serve(
         )
         print(f"  Chunked prefill with speculative decoding: {speculation_support}")
     print(f"  Prefix cache: {'enabled' if config.enable_prefix_cache else 'disabled'}")
+    print(f"  State KV: {'enabled' if config.enable_state_kv else 'disabled'}")
     print(f"  Chunk prefill: {'enabled' if config.enable_chunk_prefill else 'disabled'}")
     endpoints = "/v1/completions, /v1/chat/completions, /v1/models, /health, /metrics"
     if get_profiler().enabled:

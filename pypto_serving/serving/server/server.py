@@ -162,6 +162,20 @@ class ChatCompletionRequest(BaseModel):
         return self
 
 
+class StateOpenRequest(BaseModel):
+    """Internal state lifecycle request; never exposed as a public OpenAI field."""
+
+    state_id: str = Field(min_length=1)
+    state_epoch: int = Field(default=0, ge=0)
+    generation: int | None = Field(default=None, ge=0)
+    policy: str = "identity"
+    kv_budget_tokens: int | None = Field(default=None, gt=0)
+
+
+class StateEvictRequest(BaseModel):
+    reason: str = "pressure"
+
+
 class CompletionChoice(BaseModel):
     index: int = 0
     text: str = ""
@@ -247,6 +261,10 @@ class ServingServer:
         self.app.add_api_route("/internal/kv/events", self._kv_events, methods=["GET"])
         self.app.add_api_route("/internal/kv/snapshot", self._kv_snapshot, methods=["GET"])
         self.app.add_api_route("/internal/kv/clear", self._kv_clear, methods=["POST"])
+        self.app.add_api_route("/internal/states/open", self._state_open, methods=["POST"])
+        self.app.add_api_route("/internal/states/{state_id}/snapshot", self._state_snapshot, methods=["GET"])
+        self.app.add_api_route("/internal/states/{state_id}/evict", self._state_evict, methods=["POST"])
+        self.app.add_api_route("/internal/states/{state_id}/release", self._state_release, methods=["POST"])
         if getattr(self.engine, "metrics", None) is not None:
             self.app.add_api_route("/metrics", self._metrics, methods=["GET"])
             self.app.add_api_route("/metrics/json", self._metrics_json, methods=["GET"])
@@ -298,6 +316,42 @@ class ServingServer:
         if clear is None:
             return JSONResponse({"enabled": False})
         return JSONResponse(clear())
+
+    async def _state_open(self, request: StateOpenRequest) -> JSONResponse:
+        """Open/validate a resident state through the PyPTO state owner."""
+        open_state = getattr(self.engine, "state_open", None)
+        if open_state is None:
+            return JSONResponse({"enabled": False}, status_code=404)
+        return JSONResponse(
+            open_state(
+                request.state_id,
+                state_epoch=request.state_epoch,
+                generation=request.generation,
+                policy=request.policy,
+                kv_budget_tokens=request.kv_budget_tokens,
+            )
+        )
+
+    async def _state_snapshot(self, state_id: str) -> JSONResponse:
+        snapshot = getattr(self.engine, "state_snapshot", None)
+        if snapshot is None:
+            return JSONResponse({"enabled": False}, status_code=404)
+        value = snapshot(state_id)
+        if not value:
+            return JSONResponse({"state_id": state_id, "status": "missing"}, status_code=404)
+        return JSONResponse(value)
+
+    async def _state_evict(self, state_id: str, request: StateEvictRequest) -> JSONResponse:
+        evict = getattr(self.engine, "state_evict", None)
+        if evict is None:
+            return JSONResponse({"enabled": False}, status_code=404)
+        return JSONResponse(evict(state_id, reason=request.reason))
+
+    async def _state_release(self, state_id: str) -> JSONResponse:
+        release = getattr(self.engine, "state_release", None)
+        if release is None:
+            return JSONResponse({"enabled": False}, status_code=404)
+        return JSONResponse(release(state_id))
 
     async def _metrics(self) -> Response:
         return Response(

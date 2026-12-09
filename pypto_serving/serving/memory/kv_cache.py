@@ -55,6 +55,11 @@ class KVCacheBlock:
 
     block_id: int
     ref_cnt: int = 0
+    # References held by a parked/resident Stateful API state.  ``ref_cnt``
+    # remains the allocator's total reference count; this split lets the
+    # state manager transfer ownership from a request without making a page
+    # prematurely freeable.
+    state_ref_cnt: int = 0
     block_hash: bytes | None = None
     prev_free: "KVCacheBlock | None" = field(default=None, repr=False)
     next_free: "KVCacheBlock | None" = field(default=None, repr=False)
@@ -224,11 +229,13 @@ class KvCacheManager:
         num_blocks: int | None = None,
         block_size: int = 64,
         enable_prefix_cache: bool = True,
+        enable_state_kv: bool = False,
     ) -> None:
         """Create an empty registry of model-specific KV pools."""
         self._pools: dict[str, _CachePool] = {}
         self.block_size = block_size
         self.enable_prefix_cache = enable_prefix_cache
+        self.enable_state_kv = bool(enable_state_kv)
         # The epoch makes every opaque handle process-local.  A serving
         # restart therefore turns all persisted Gateway mappings into safe
         # misses instead of risking reuse of a recycled physical block id.
@@ -271,6 +278,11 @@ class KvCacheManager:
         self.checkpoint_writer = GroupCheckpointWriter(self)
         self._reservations: GroupedCacheReservations | None = None
         self.tiering = None
+        # Imported lazily to keep the metadata manager independent from the
+        # concrete cache implementation and avoid a module import cycle.
+        from .state_kv import StateKVManager
+
+        self.state_kv_manager = StateKVManager(self, enabled=self.enable_state_kv)
         if num_blocks is not None:
             self._init_blocks(num_blocks, block_size)
 
@@ -346,6 +358,12 @@ class KvCacheManager:
             "worker_id": self.worker_id,
             "replica_id": self.replica_id,
             "runtime_epoch": self.runtime_epoch,
+            "state_kv": {
+                "enabled": self.enable_state_kv,
+                "protocol": "pypto-state-kv/1",
+                "ownership": "request+state" if self.enable_state_kv else "request-only",
+                "layout": "contiguous-pages",
+            },
         }
 
     def _block_handle(self, block: KVCacheBlock, block_hash: bytes) -> str:
@@ -359,6 +377,7 @@ class KvCacheManager:
         block: KVCacheBlock | None = None,
         block_hash: bytes | None = None,
         token_count: int | None = None,
+        metadata: dict | None = None,
     ) -> None:
         """Append an address-free cache lifecycle event to the bounded queue."""
         with self._event_lock:
@@ -374,6 +393,8 @@ class KvCacheManager:
                     "block_handle": self._block_handle(block, block_hash),
                     "token_count": int(token_count or self.block_size),
                 })
+            if metadata:
+                event.update(metadata)
             if len(self._event_buffer) == self._event_buffer.maxlen:
                 self._event_dropped += 1
             self._event_buffer.append(event)
@@ -430,6 +451,12 @@ class KvCacheManager:
 
     def clear_prefix_cache(self) -> dict:
         """Invalidate all local prefix hashes and publish one clear event."""
+        if self.enable_state_kv:
+            # A clear invalidates both the hash index and state-owned page
+            # descriptors.  Keep the state entries as safe misses for
+            # reconciliation rather than silently retaining stale ownership.
+            for state_id in tuple(self.state_kv_manager.states):
+                self.state_kv_manager.evict_state(state_id, reason="prefix_cache_clear")
         with self._event_lock:
             self._event_seq += 1
             self._event_buffer.append({"event_id": str(self._event_seq), "type": "clear"})
@@ -445,6 +472,34 @@ class KvCacheManager:
         if self._group_checkpoints is not None:
             self._group_checkpoints = GroupPrefixCheckpoints()
         return {"event_id": str(self._event_seq), "runtime_epoch": self.runtime_epoch}
+
+    # State-owned KV lifecycle is intentionally exposed through the cache
+    # manager so engine/scheduler callers do not reach into allocator
+    # internals.  The manager remains a no-op only when the explicit
+    # ``enable_state_kv`` feature flag is false.
+    def open_state(self, state_id: str, **kwargs) -> dict:
+        return self.state_kv_manager.open_state(state_id, **kwargs)
+
+    def attach_state_request(self, state_id: str, request_id: str, **kwargs) -> dict:
+        return self.state_kv_manager.attach_request(state_id, request_id, **kwargs)
+
+    def detach_state_request(self, request_id: str, block_ids: Iterable[int] = ()) -> None:
+        self.state_kv_manager.detach_request(request_id, block_ids)
+
+    def publish_state(self, state_id: str, block_ids: Iterable[int], **kwargs) -> dict:
+        return self.state_kv_manager.publish_turn(state_id, block_ids, **kwargs)
+
+    def park_state(self, state_id: str) -> dict:
+        return self.state_kv_manager.park_state(state_id)
+
+    def evict_state(self, state_id: str, **kwargs) -> dict:
+        return self.state_kv_manager.evict_state(state_id, **kwargs)
+
+    def release_state(self, state_id: str) -> dict:
+        return self.state_kv_manager.release_state(state_id)
+
+    def state_snapshot(self, state_id: str | None = None) -> dict:
+        return self.state_kv_manager.snapshot(state_id)
 
     def validate_external_plan(self, plan: dict | None) -> dict:
         """Validate a Gateway plan without making it a correctness dependency.
@@ -925,9 +980,7 @@ class KvCacheManager:
         block = self.hash_to_block.get(block_hash)
         if block is None:
             return None
-        if block.ref_cnt == 0:
-            self.free_queue.remove(block)
-        block.ref_cnt += 1
+        self._acquire_block_ref(block)
         return block
 
     def cache_block(self, block: KVCacheBlock, block_hash: bytes) -> None:
@@ -964,6 +1017,26 @@ class KvCacheManager:
         block.ref_cnt -= 1
         if block.ref_cnt == 0:
             self.free_queue.append(block)
+
+    def _acquire_block_ref(self, block: KVCacheBlock) -> None:
+        """Acquire a request/reference-counted page, including unhashed pages."""
+        if block.ref_cnt == 0:
+            self.free_queue.remove(block)
+        block.ref_cnt += 1
+
+    def _retain_state_block(self, block: KVCacheBlock | None) -> None:
+        """Acquire one long-lived state owner reference to a resident block."""
+        if block is None or block.ref_cnt <= 0:
+            raise ValueError("cannot retain a non-resident KV block")
+        self._acquire_block_ref(block)
+        block.state_ref_cnt += 1
+
+    def _release_state_block(self, block: KVCacheBlock | None) -> None:
+        """Release one state owner reference through the normal free queue."""
+        if block is None or block.state_ref_cnt <= 0:
+            return
+        block.state_ref_cnt -= 1
+        self.release(block)
 
     @staticmethod
     def _iter_token_block_hashes(

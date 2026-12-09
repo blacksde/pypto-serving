@@ -1,0 +1,196 @@
+import pytest
+
+from pypto_serving.serving.memory.kv_cache import KvCacheManager
+from pypto_serving.serving.memory.state_kv import StateKVError
+from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
+
+
+def _resident_cache(*, blocks=2, block_size=2):
+    cache = KvCacheManager(
+        num_blocks=blocks,
+        block_size=block_size,
+        enable_prefix_cache=True,
+        enable_state_kv=True,
+    )
+    physical = cache.allocate_blocks(blocks)
+    assert physical is not None
+    hashes = cache.compute_block_hashes(list(range(blocks * block_size)))
+    for block, block_hash in zip(physical, hashes):
+        cache.cache_block(block, block_hash)
+    return cache, physical
+
+
+def test_state_owner_survives_request_release_and_resume():
+    cache, physical = _resident_cache()
+    state = cache.open_state("agent-1", state_epoch=4)
+    assert state["status"] == "open"
+
+    published = cache.publish_state(
+        "agent-1",
+        [block.block_id for block in physical],
+        logical_length=4,
+        token_ids=[0, 1, 2, 3],
+        retained_positions=range(4),
+        state_epoch=4,
+    )
+    assert published["generation"] == 1
+    assert published["status"] == "resident"
+    assert all(block.state_ref_cnt == 1 for block in physical)
+
+    # The request that produced the state can release its refs while the
+    # state owner keeps both pages out of the allocator free queue.
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+    assert all(block.ref_cnt == 1 for block in physical)
+
+    resumed = cache.attach_state_request("agent-1", "request-2", state_epoch=4, generation=1)
+    assert resumed["accepted"] is True
+    assert resumed["hit_tokens"] == 4
+    cache.detach_state_request("request-2", resumed["block_ids"])
+    assert all(block.ref_cnt == 1 for block in physical)
+
+    evicted = cache.evict_state("agent-1", reason="pressure")
+    assert evicted["status"] == "evicted"
+    assert all(block.ref_cnt == 0 and block.state_ref_cnt == 0 for block in physical)
+
+
+def test_state_generation_and_epoch_are_fenced():
+    cache, physical = _resident_cache(blocks=1)
+    cache.open_state("agent-2", state_epoch=7)
+    cache.publish_state(
+        "agent-2",
+        [physical[0].block_id],
+        logical_length=2,
+        token_ids=[0, 1],
+        state_epoch=7,
+    )
+    with pytest.raises(StateKVError, match="state_epoch_mismatch"):
+        cache.attach_state_request("agent-2", "request-stale-epoch", state_epoch=8, generation=1)
+    with pytest.raises(StateKVError, match="state_generation_mismatch"):
+        cache.attach_state_request("agent-2", "request-stale-generation", state_epoch=7, generation=0)
+
+
+def test_state_resume_checks_prompt_block_proof_before_pinning():
+    cache, physical = _resident_cache(blocks=1)
+    hashes = cache.compute_block_hashes([0, 1])
+    cache.open_state("agent-proof")
+    cache.publish_state(
+        "agent-proof",
+        [physical[0].block_id],
+        logical_length=2,
+        token_ids=[0, 1],
+        block_hashes=hashes,
+    )
+    result = cache.attach_state_request(
+        "agent-proof",
+        "request-wrong-prompt",
+        block_hashes=cache.compute_block_hashes([8, 9]),
+    )
+    assert result == {
+        "accepted": False,
+        "reason": "prompt_proof_mismatch",
+        "hit_tokens": 0,
+    }
+    assert physical[0].ref_cnt == 2  # request allocation + state owner only
+
+
+def test_state_resume_exposes_only_complete_pages():
+    cache, physical = _resident_cache(blocks=2)
+    cache.open_state("agent-tail")
+    cache.publish_state(
+        "agent-tail",
+        [block.block_id for block in physical],
+        logical_length=3,
+        token_ids=[0, 1, 2],
+    )
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+    result = cache.attach_state_request("agent-tail", "request-tail")
+    assert result["accepted"] is True
+    assert result["hit_tokens"] == 2
+    assert result["block_ids"] == [physical[0].block_id]
+    cache.detach_state_request("request-tail", result["block_ids"])
+
+
+def test_state_clear_turns_resident_state_into_safe_miss():
+    cache, physical = _resident_cache(blocks=1)
+    cache.open_state("agent-3")
+    cache.publish_state("agent-3", [physical[0].block_id], logical_length=2, token_ids=[0, 1])
+    cache.release_blocks_by_ids([physical[0].block_id])
+
+    cache.clear_prefix_cache()
+    state = cache.state_snapshot("agent-3")
+    assert state["status"] == "evicted"
+    assert state["block_ids"] == []
+    assert cache.attach_state_request("agent-3", "request-after-clear")["accepted"] is False
+
+
+def test_state_kv_switch_is_explicit_and_capability_is_address_free():
+    disabled = KvCacheManager(num_blocks=1, block_size=2, enable_state_kv=False)
+    assert disabled.capability()["state_kv"]["enabled"] is False
+    with pytest.raises(StateKVError, match="state_kv_disabled"):
+        disabled.open_state("disabled")
+
+    enabled = KvCacheManager(num_blocks=1, block_size=2, enable_state_kv=True)
+    capability = enabled.capability()
+    assert capability["state_kv"] == {
+        "enabled": True,
+        "protocol": "pypto-state-kv/1",
+        "ownership": "request+state",
+        "layout": "contiguous-pages",
+    }
+
+
+def test_scheduler_publishes_state_before_releasing_request_pages():
+    cache, physical = _resident_cache(blocks=1)
+    # Treat the page as a newly allocated request page; it has one request ref
+    # and is not yet owned by a state.
+    cache.release_blocks_by_ids([physical[0].block_id])
+    physical = cache.allocate_blocks(1)
+    assert physical is not None
+    request = Request(
+        request_id="request-publish",
+        prompt_token_ids=[11, 12],
+        max_new_tokens=2,
+        allocated_block_ids=[physical[0].block_id],
+        state_id="agent-publish",
+        state_epoch=2,
+    )
+    scheduler = Scheduler(SchedulerConfig(max_seq_len=8), cache)
+    scheduler.requests[request.request_id] = request
+    scheduler.finish_request(request.request_id, RequestStatus.FINISHED_LENGTH)
+    state = cache.state_snapshot("agent-publish")
+    assert state["status"] == "parked"
+    assert state["generation"] == 1
+    assert physical[0].state_ref_cnt == 1
+    assert physical[0].ref_cnt == 1
+
+
+def test_scheduler_releases_source_generation_after_target_publish():
+    cache, physical = _resident_cache(blocks=2)
+    cache.open_state("source")
+    cache.publish_state("source", [physical[0].block_id], logical_length=2, token_ids=[1, 2])
+    cache.release_blocks_by_ids([physical[0].block_id])
+    cache.release_blocks_by_ids([physical[1].block_id])
+
+    # A new request resumes source and allocates a second page for target.
+    resumed = cache.attach_state_request("source", "request-advance")
+    assert resumed["accepted"] is True
+    new_block = cache.allocate_blocks(1)
+    assert new_block is not None
+    request = Request(
+        request_id="request-advance",
+        prompt_token_ids=[1, 2, 3, 4],
+        max_new_tokens=1,
+        cached_block_ids=resumed["block_ids"],
+        allocated_block_ids=[new_block[0].block_id],
+        state_id="target",
+        state_source_id="source",
+        state_kv_attached=True,
+    )
+    scheduler = Scheduler(SchedulerConfig(max_seq_len=8), cache)
+    scheduler.requests[request.request_id] = request
+    scheduler.finish_request(request.request_id, RequestStatus.FINISHED_LENGTH)
+
+    assert cache.state_snapshot("source")["status"] == "evicted"
+    assert cache.state_snapshot("target")["status"] == "parked"
+    assert cache.state_snapshot("target")["generation"] == 1
+    assert all(cache.blocks[block_id].state_ref_cnt == 1 for block_id in (physical[0].block_id, new_block[0].block_id))

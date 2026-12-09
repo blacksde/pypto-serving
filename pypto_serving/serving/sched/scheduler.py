@@ -20,6 +20,7 @@ from enum import Enum, auto
 from pypto_serving.config.types import KVCacheGroupSpec
 from pypto_serving.serving.constraints import ConstraintSpec
 from pypto_serving.serving.memory.kv_cache import GroupBlockSnapshot, KVCacheCapacityError, KvCacheManager
+from pypto_serving.serving.memory.state_kv import StateKVError
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +186,18 @@ class Request:
     cache_reservation_id: str = ""
     requires_initial_step: bool = False
     num_replay_tokens: int = 0
+    # Stateful API metadata.  State ownership is held by KvCacheManager's
+    # StateKVManager; these fields only carry the request's attachment and
+    # let cleanup transfer pages back to that owner.
+    state_id: str | None = None
+    # Source generation attached for this request when Gateway publishes the
+    # completed turn under a new response/state id. It is released only after
+    # the target state has acquired its owner refs.
+    state_source_id: str | None = None
+    state_epoch: int | None = None
+    state_generation: int | None = None
+    state_kv_attached: bool = False
+    state_kv_policy: str = "identity"
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -1406,8 +1419,78 @@ class Scheduler:
         return {"request": victim, "returned_tokens": returned_tokens}
 
     def _free_request_blocks(self, request: Request) -> None:
+        all_block_ids = request.cached_block_ids + request.allocated_block_ids
+        state_published = False
+        if (
+            self.kv_cache_manager.enable_state_kv
+            and request.state_id
+            and request.status is not RequestStatus.FINISHED_ABORTED
+            and all_block_ids
+        ):
+            try:
+                state_epoch = request.state_epoch if request.state_epoch is not None else 0
+                self.kv_cache_manager.open_state(
+                    request.state_id,
+                    state_epoch=state_epoch,
+                    generation=request.state_generation,
+                    policy=request.state_kv_policy,
+                )
+                self.kv_cache_manager.publish_state(
+                    request.state_id,
+                    all_block_ids,
+                    logical_length=len(request.all_token_ids),
+                    token_ids=request.all_token_ids,
+                    retained_positions=range(len(request.all_token_ids)),
+                    block_hashes=request.block_hashes,
+                    state_epoch=state_epoch,
+                    generation=request.state_generation,
+                    policy=request.state_kv_policy,
+                )
+                self.kv_cache_manager.park_state(request.state_id)
+                state_published = True
+            except (StateKVError, RuntimeError, ValueError) as error:
+                # State KV is a performance cache.  A failed publication must
+                # never keep request pages pinned or change response semantics.
+                logger.warning(
+                    "state_kv publish failed request_id=%s state_id=%s reason=%s",
+                    request.request_id,
+                    request.state_id,
+                    error,
+                )
+        # The current Gateway maps each response id to a target state
+        # generation. Once that target owns the pages, release the attached
+        # source generation to avoid pinning every prior response forever.
+        # Response history remains durable, so a branch from an older response
+        # safely falls back to full prefill after this best-effort eviction.
+        if (
+            state_published
+            and request.state_kv_attached
+            and request.state_source_id
+            and request.state_source_id != request.state_id
+        ):
+            try:
+                self.kv_cache_manager.evict_state(
+                    request.state_source_id,
+                    reason="state_generation_advanced",
+                )
+            except (StateKVError, RuntimeError, ValueError) as error:
+                logger.debug(
+                    "state_kv source generation release failed request_id=%s source=%s reason=%s",
+                    request.request_id,
+                    request.state_source_id,
+                    error,
+                )
+        request.state_source_id = None
+        cached_ids_to_release = list(request.cached_block_ids)
+        if request.state_kv_attached:
+            self.kv_cache_manager.detach_state_request(
+                request.request_id,
+                request.cached_block_ids,
+            )
+            request.state_kv_attached = False
+            cached_ids_to_release = []
         self.kv_cache_manager.release_blocks_by_ids(
-            request.cached_block_ids,
+            cached_ids_to_release,
             request.allocated_block_ids,
         )
         request.cached_block_ids = []
@@ -1423,6 +1506,10 @@ class Scheduler:
         request.num_group_blocks_cached = {}
         request.group_cache_valid_from = {}
         request.prefix_cache_hit_tokens = 0
+        if state_published:
+            request.state_generation = (
+                self.kv_cache_manager.state_snapshot(request.state_id).get("generation")
+            )
 
     def _cache_completed_blocks(
         self,
