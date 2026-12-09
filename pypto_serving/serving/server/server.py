@@ -176,6 +176,10 @@ class StateEvictRequest(BaseModel):
     reason: str = "pressure"
 
 
+class StateReconcileRequest(BaseModel):
+    snapshot: dict = Field(default_factory=dict)
+
+
 class CompletionChoice(BaseModel):
     index: int = 0
     text: str = ""
@@ -262,6 +266,7 @@ class ServingServer:
         self.app.add_api_route("/internal/kv/snapshot", self._kv_snapshot, methods=["GET"])
         self.app.add_api_route("/internal/kv/clear", self._kv_clear, methods=["POST"])
         self.app.add_api_route("/internal/states/open", self._state_open, methods=["POST"])
+        self.app.add_api_route("/internal/states/reconcile", self._state_reconcile, methods=["POST"])
         self.app.add_api_route("/internal/states/{state_id}/snapshot", self._state_snapshot, methods=["GET"])
         self.app.add_api_route("/internal/states/{state_id}/evict", self._state_evict, methods=["POST"])
         self.app.add_api_route("/internal/states/{state_id}/release", self._state_release, methods=["POST"])
@@ -340,6 +345,12 @@ class ServingServer:
         if not value:
             return JSONResponse({"state_id": state_id, "status": "missing"}, status_code=404)
         return JSONResponse(value)
+
+    async def _state_reconcile(self, request: StateReconcileRequest) -> JSONResponse:
+        reconcile = getattr(self.engine, "state_reconcile", None)
+        if reconcile is None:
+            return JSONResponse({"enabled": False}, status_code=404)
+        return JSONResponse(reconcile(request.snapshot))
 
     async def _state_evict(self, state_id: str, request: StateEvictRequest) -> JSONResponse:
         evict = getattr(self.engine, "state_evict", None)

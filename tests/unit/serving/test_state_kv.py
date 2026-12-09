@@ -1,11 +1,12 @@
 import base64
+import asyncio
 import gzip
 import hashlib
 import json
 
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
 from pypto_serving.config.types import GenerateConfig
-from pypto_serving.serving.server.server import ServingServer
+from pypto_serving.serving.server.server import ServingServer, StateReconcileRequest
 from pypto_serving.serving.sched.scheduler import Request, Scheduler, SchedulerConfig
 
 
@@ -422,3 +423,18 @@ def test_cache_lifecycle_events_report_eviction_clear_and_snapshot_gap():
     cleared = cache.clear_prefix_cache()
     assert int(cleared["event_id"]) == events["next_event_id"] + 1
     assert cache.event_batch(since=events["next_event_id"])["events"][0]["type"] == "clear"
+
+
+def test_server_exposes_state_reconcile_endpoint_handler():
+    class _Engine:
+        def state_reconcile(self, snapshot):
+            assert snapshot == {"agent": {"generation": 3}}
+            return {"changed_state_ids": ["agent"], "count": 1}
+
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+    response = asyncio.run(
+        server._state_reconcile(
+            StateReconcileRequest(snapshot={"agent": {"generation": 3}})
+        )
+    )
+    assert json.loads(response.body) == {"changed_state_ids": ["agent"], "count": 1}

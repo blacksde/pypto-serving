@@ -2224,6 +2224,9 @@ class AsyncLLMEngine:
     def state_snapshot(self, state_id: str | None = None) -> dict:
         return self.kv_cache_manager.state_snapshot(state_id)
 
+    def state_reconcile(self, snapshot: dict) -> dict:
+        return self.kv_cache_manager.reconcile_states(snapshot)
+
     def state_evict(self, state_id: str, **kwargs) -> dict:
         return self.kv_cache_manager.evict_state(state_id, **kwargs)
 
