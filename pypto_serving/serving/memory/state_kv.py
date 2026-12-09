@@ -370,15 +370,61 @@ class StateKVManager:
             return {key: value.snapshot() for key, value in self._states.items()}
 
     def reconcile(self, snapshot: dict) -> dict:
-        """Mark local states partial when a remote snapshot proves pages missing."""
+        """Reconcile local state metadata with a remote snapshot.
+
+        ``snapshot()`` returns ``{state_id: entry}``, while the event/snapshot
+        HTTP protocol may wrap that mapping in ``{"states": ...}`` or send a
+        list of state ids. Accept all three forms. A remote generation behind
+        the local generation is stale and must not overwrite a newer local
+        page table; both missing and fenced entries become safe partial misses.
+        """
         self._require_enabled()
-        valid_ids = set(snapshot.get("states", ())) if isinstance(snapshot, dict) else set()
+        if not isinstance(snapshot, dict):
+            remote_states: dict[str, object] = {}
+        else:
+            raw_states = snapshot.get("states", snapshot)
+            if isinstance(raw_states, dict):
+                remote_states = raw_states
+            elif isinstance(raw_states, (list, tuple, set)):
+                remote_states = {str(state_id): {} for state_id in raw_states}
+            else:
+                remote_states = {}
         changed = []
         with self._lock:
             for state_id, entry in self._states.items():
-                if state_id not in valid_ids and entry.status in {"resident", "parked"}:
+                if entry.status not in {"resident", "parked", "compacting"}:
+                    continue
+                remote = remote_states.get(state_id)
+                reason = None
+                if remote is None:
+                    reason = "snapshot_missing"
+                elif isinstance(remote, dict):
+                    if remote.get("runtime_epoch") not in (None, self.cache.runtime_epoch):
+                        reason = "runtime_epoch_mismatch"
+                    elif remote.get("status") in {"evicted", "released", "partial"}:
+                        reason = str(remote["status"])
+                    else:
+                        try:
+                            remote_epoch = (
+                                int(remote["state_epoch"])
+                                if remote.get("state_epoch") is not None
+                                else None
+                            )
+                            remote_generation = (
+                                int(remote["generation"])
+                                if remote.get("generation") is not None
+                                else None
+                            )
+                        except (TypeError, ValueError):
+                            reason = "invalid_snapshot_fence"
+                        if reason is None and remote_epoch is not None and remote_epoch != entry.state_epoch:
+                            reason = "state_epoch_mismatch"
+                        if reason is None and remote_generation is not None and remote_generation < entry.generation:
+                            reason = "stale_generation"
+                if reason is not None:
                     entry.status = "partial"
                     changed.append(state_id)
+                    self._emit("state_partial", entry, reason=reason)
         return {"changed_state_ids": changed, "count": len(changed)}
 
     def _validate_identity(

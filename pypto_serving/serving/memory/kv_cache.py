@@ -501,6 +501,9 @@ class KvCacheManager:
     def state_snapshot(self, state_id: str | None = None) -> dict:
         return self.state_kv_manager.snapshot(state_id)
 
+    def reconcile_states(self, snapshot: dict) -> dict:
+        return self.state_kv_manager.reconcile(snapshot)
+
     def validate_external_plan(self, plan: dict | None) -> dict:
         """Validate a Gateway plan without making it a correctness dependency.
 

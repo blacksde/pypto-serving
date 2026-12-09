@@ -123,6 +123,42 @@ def test_state_clear_turns_resident_state_into_safe_miss():
     assert cache.attach_state_request("agent-3", "request-after-clear")["accepted"] is False
 
 
+def test_state_reconcile_accepts_local_snapshot_mapping_without_false_partial():
+    cache, physical = _resident_cache(blocks=1)
+    cache.open_state("agent-reconcile")
+    cache.publish_state("agent-reconcile", [physical[0].block_id], logical_length=2, token_ids=[0, 1])
+    snapshot = cache.state_snapshot()
+
+    result = cache.reconcile_states(snapshot)
+    assert result == {"changed_state_ids": [], "count": 0}
+    assert cache.state_snapshot("agent-reconcile")["status"] == "resident"
+
+
+def test_state_reconcile_fences_stale_generation_and_missing_state():
+    cache, physical = _resident_cache(blocks=2)
+    cache.open_state("agent-stale")
+    cache.publish_state("agent-stale", [physical[0].block_id], logical_length=2, token_ids=[0, 1])
+    cache.release_blocks_by_ids([physical[0].block_id])
+    cache.open_state("agent-missing")
+    cache.publish_state("agent-missing", [physical[1].block_id], logical_length=2, token_ids=[2, 3])
+    cache.release_blocks_by_ids([physical[1].block_id])
+
+    result = cache.reconcile_states(
+        {
+            "states": {
+                "agent-stale": {
+                    "runtime_epoch": cache.runtime_epoch,
+                    "state_epoch": 0,
+                    "generation": 0,
+                }
+            }
+        }
+    )
+    assert result["changed_state_ids"] == ["agent-stale", "agent-missing"]
+    assert cache.state_snapshot("agent-stale")["status"] == "partial"
+    assert cache.state_snapshot("agent-missing")["status"] == "partial"
+
+
 def test_state_kv_switch_is_explicit_and_capability_is_address_free():
     disabled = KvCacheManager(num_blocks=1, block_size=2, enable_state_kv=False)
     assert disabled.capability()["state_kv"]["enabled"] is False
@@ -194,3 +230,32 @@ def test_scheduler_releases_source_generation_after_target_publish():
     assert cache.state_snapshot("target")["status"] == "parked"
     assert cache.state_snapshot("target")["generation"] == 1
     assert all(cache.blocks[block_id].state_ref_cnt == 1 for block_id in (physical[0].block_id, new_block[0].block_id))
+
+
+def test_abort_releases_request_ref_without_publishing_or_evicting_state():
+    cache, physical = _resident_cache(blocks=1)
+    cache.open_state("agent-abort")
+    cache.publish_state("agent-abort", [physical[0].block_id], logical_length=2, token_ids=[1, 2])
+    cache.release_blocks_by_ids([physical[0].block_id])
+    resumed = cache.attach_state_request("agent-abort", "request-abort")
+    assert resumed["accepted"] is True
+
+    request = Request(
+        request_id="request-abort",
+        prompt_token_ids=[1, 2],
+        max_new_tokens=2,
+        cached_block_ids=resumed["block_ids"],
+        state_id="agent-abort",
+        state_generation=resumed["generation"],
+        state_kv_attached=True,
+    )
+    scheduler = Scheduler(SchedulerConfig(max_seq_len=8), cache)
+    scheduler.requests[request.request_id] = request
+    scheduler.abort_request(request.request_id)
+
+    state = cache.state_snapshot("agent-abort")
+    assert state["status"] == "resident"
+    assert state["generation"] == 1
+    assert state["owner_ref_count"] == 1
+    assert physical[0].ref_cnt == 1
+    assert request.request_id not in scheduler.requests
