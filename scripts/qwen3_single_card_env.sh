@@ -31,9 +31,18 @@ latest_ready() {
   find "$PYPTO_CACHE_DIR/artifacts" -path "*/ready/next_levels/${stage}/kernel_config.py" \
     -printf '%T@ %h/../..\n' 2>/dev/null | sort -nr | awk 'NR==1 {print $2}'
 }
-export PYPTO_QWEN3_PREFILL_ARTIFACT="${PYPTO_QWEN3_PREFILL_ARTIFACT:-$(latest_ready prefill_fwd)}"
-export PYPTO_QWEN3_DECODE_ARTIFACT="${PYPTO_QWEN3_DECODE_ARTIFACT:-$(latest_ready decode_fwd)}"
-export PYPTO_QWEN3_TOPK_SELECT_ARTIFACT="${PYPTO_QWEN3_TOPK_SELECT_ARTIFACT:-$(latest_ready topk_select_fwd)}"
+# READY artifacts are tied to the device topology that produced them.  Keep
+# automatic loading for the validated single-card path, but allow a caller to
+# force a fresh device-local JIT build when moving to another NPU.  Reusing a
+# chip binary compiled for a different device can hang during static-tensor
+# upload before the HTTP server becomes ready.
+if [[ "${PYPTO_QWEN3_LOAD_ARTIFACTS:-1}" == "1" ]]; then
+  export PYPTO_QWEN3_PREFILL_ARTIFACT="${PYPTO_QWEN3_PREFILL_ARTIFACT:-$(latest_ready prefill_fwd)}"
+  export PYPTO_QWEN3_DECODE_ARTIFACT="${PYPTO_QWEN3_DECODE_ARTIFACT:-$(latest_ready decode_fwd)}"
+  export PYPTO_QWEN3_TOPK_SELECT_ARTIFACT="${PYPTO_QWEN3_TOPK_SELECT_ARTIFACT:-$(latest_ready topk_select_fwd)}"
+else
+  unset PYPTO_QWEN3_PREFILL_ARTIFACT PYPTO_QWEN3_DECODE_ARTIFACT PYPTO_QWEN3_TOPK_SELECT_ARTIFACT
+fi
 
 if [[ ! -d "$PYPTO_LIB_ROOT/models/qwen3_14b" ]]; then
   echo "Qwen3-14B pypto-lib kernels not found under PYPTO_LIB_ROOT=$PYPTO_LIB_ROOT" >&2
