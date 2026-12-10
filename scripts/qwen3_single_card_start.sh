@@ -17,10 +17,14 @@ fi
 args=(
   --model "$PYPTO_QWEN3_MODEL_DIR" --backend npu --platform "${PYPTO_QWEN3_PLATFORM:-a2a3}"
   --device "$PYPTO_QWEN3_DEVICE" --host "${PYPTO_QWEN3_HOST:-0.0.0.0}"
-  --port "$PYPTO_QWEN3_PORT" --max-model-len 32768 --max-num-seqs 16
-  --max-num-batched-tokens 8192 --long-prefill-token-threshold 4096
-  --enable-prefix-caching --ring-heap 2147483648 --ring-task-window 262144
-  --ring-dep-pool 262144
+  --port "$PYPTO_QWEN3_PORT"
+  --max-model-len "${PYPTO_QWEN3_MAX_MODEL_LEN:-32768}"
+  --max-num-seqs "${PYPTO_QWEN3_MAX_NUM_SEQS:-16}"
+  --max-num-batched-tokens "${PYPTO_QWEN3_MAX_NUM_BATCHED_TOKENS:-8192}"
+  --long-prefill-token-threshold "${PYPTO_QWEN3_LONG_PREFILL_TOKEN_THRESHOLD:-4096}"
+  --enable-prefix-caching --ring-heap "${PYPTO_QWEN3_RING_HEAP:-2147483648}"
+  --ring-task-window "${PYPTO_QWEN3_RING_TASK_WINDOW:-262144}"
+  --ring-dep-pool "${PYPTO_QWEN3_RING_DEP_POOL:-262144}"
 )
 if [[ "${PYPTO_QWEN3_STATE_KV:-false}" == "true" ]]; then
   args+=(--enable-state-kv)
