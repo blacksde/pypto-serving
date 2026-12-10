@@ -943,6 +943,11 @@ class KvCacheManager:
         if num_blocks <= 0:
             return []
         if self.num_free_blocks < num_blocks:
+            if self.enable_state_kv:
+                self.state_kv_manager.reclaim_for_allocation(
+                    num_blocks - self.num_free_blocks
+                )
+        if self.num_free_blocks < num_blocks:
             return None
         blocks: list[KVCacheBlock] = []
         for _ in range(num_blocks):

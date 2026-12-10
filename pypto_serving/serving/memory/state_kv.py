@@ -431,15 +431,63 @@ class StateKVManager:
             entry = self._states.get(state_id)
             if entry is None:
                 return {"state_id": state_id, "status": "missing"}
-            for block_id in entry.block_ids:
-                self.cache._release_state_block(self._block(block_id))
-            entry.block_ids = ()
-            entry.owner_ref_count = 0
-            entry.status = "evicted"
-            entry.generation += 1
-            entry.last_access_ns = time.monotonic_ns()
-            self._emit("state_evicted", entry, reason=reason)
-            return entry.snapshot()
+            return self._evict_entry_locked(entry, reason=reason)
+
+    def reclaim_for_allocation(self, required_blocks: int) -> dict:
+        """Evict inactive state pages when the allocator needs capacity.
+
+        State owner references intentionally keep pages out of the normal free
+        queue.  Under pressure, however, a parked state must be a reclaimable
+        cache victim; otherwise a long-lived state can make an unrelated
+        request fail with an apparent OOM.  Active requests are never chosen.
+        The oldest inactive state is evicted first and each eviction emits the
+        normal state event consumed by Gateway's durable state mapping.
+        """
+        self._require_enabled()
+        needed = max(0, int(required_blocks))
+        if needed == 0:
+            return {"required_blocks": 0, "freed_blocks": 0, "state_ids": []}
+        with self._lock:
+            candidates = sorted(
+                (
+                    entry
+                    for entry in self._states.values()
+                    if entry.block_ids
+                    and not entry.request_ids
+                    and entry.status in {"open", "resident", "parked"}
+                ),
+                key=lambda entry: (
+                    0 if entry.status == "parked" else 1,
+                    entry.last_access_ns,
+                    entry.state_id,
+                ),
+            )
+            freed = 0
+            evicted: list[str] = []
+            for entry in candidates:
+                if freed >= needed:
+                    break
+                count = len(entry.block_ids)
+                self._evict_entry_locked(entry, reason="capacity")
+                freed += count
+                evicted.append(entry.state_id)
+            return {
+                "required_blocks": needed,
+                "freed_blocks": freed,
+                "state_ids": evicted,
+            }
+
+    def _evict_entry_locked(self, entry: StateKVEntry, *, reason: str) -> dict:
+        """Release one entry; caller must hold ``self._lock``."""
+        for block_id in entry.block_ids:
+            self.cache._release_state_block(self._block(block_id))
+        entry.block_ids = ()
+        entry.owner_ref_count = 0
+        entry.status = "evicted"
+        entry.generation += 1
+        entry.last_access_ns = time.monotonic_ns()
+        self._emit("state_evicted", entry, reason=reason)
+        return entry.snapshot()
 
     def release_state(self, state_id: str) -> dict:
         """Explicitly close a state and release all resident page refs."""

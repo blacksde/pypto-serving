@@ -123,6 +123,28 @@ def test_state_clear_turns_resident_state_into_safe_miss():
     assert cache.attach_state_request("agent-3", "request-after-clear")["accepted"] is False
 
 
+def test_allocator_pressure_evicts_oldest_inactive_state_and_emits_event():
+    cache = KvCacheManager(num_blocks=2, block_size=2, enable_state_kv=True)
+    first = cache.allocate_blocks(1)
+    assert first is not None
+    cache.open_state("agent-old")
+    cache.publish_state("agent-old", [first[0].block_id], logical_length=2)
+    cache.release_blocks_by_ids([first[0].block_id])
+    cache.park_state("agent-old")
+
+    # The only page is state-owned and therefore absent from the ordinary
+    # free queue.  A new request must reclaim the parked state before it can
+    # allocate a page, and the state must become a safe miss.
+    replacement = cache.allocate_blocks(2)
+    assert replacement is not None
+    assert cache.state_snapshot("agent-old")["status"] == "evicted"
+    assert cache.state_snapshot("agent-old")["block_ids"] == []
+    events = cache.event_batch()["events"]
+    evictions = [event for event in events if event["type"] == "state_evicted"]
+    assert evictions[-1]["state_id"] == "agent-old"
+    assert evictions[-1]["reason"] == "capacity"
+
+
 def test_release_state_rejects_active_request_without_leaking_request_mapping():
     cache, physical = _resident_cache(blocks=1)
     cache.open_state("agent-active")
