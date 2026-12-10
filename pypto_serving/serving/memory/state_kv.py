@@ -220,6 +220,16 @@ class StateKVManager:
             entry.request_ids.add(request_id)
             self._request_states[request_id] = state_id
             entry.last_access_ns = time.monotonic_ns()
+            # Keep resume observable at the state boundary.  This event is
+            # deliberately address-free and carries only the amount of KV
+            # that was accepted for this request; the P6 runner uses it to
+            # prove that an ON replay actually exercised state-owned KV.
+            self._emit(
+                "state_resumed",
+                entry,
+                request_id=request_id,
+                hit_tokens=len(usable_block_ids) * self.cache.block_size,
+            )
             return {
                 "accepted": True,
                 "reason": "ok",

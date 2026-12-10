@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 try:
-    from fastapi import FastAPI, Query
+    from fastapi import FastAPI, HTTPException, Query
     from fastapi.responses import JSONResponse, Response, StreamingResponse
     from pydantic import BaseModel, Field, model_serializer, model_validator
 except ImportError as e:
@@ -614,6 +614,22 @@ class ServingServer:
                         completion_tokens=output.completion_tokens,
                         total_tokens=output.prompt_tokens + output.completion_tokens,
                     )
+
+            # A worker failure is represented by a terminal TokenOutput with
+            # ``finish_reason=error``.  Do not turn that terminal marker into
+            # an HTTP 200 empty completion: Gateway and benchmark runners
+            # would otherwise record a fake zero-token success and a failed
+            # long-context run could be mistaken for a latency win.
+            if final_output is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="inference ended without a terminal output",
+                )
+            if final_output.finish_reason == "error":
+                raise HTTPException(
+                    status_code=503,
+                    detail="inference worker failed while serving the request",
+                )
 
             boom_kv_manifest = (
                 self.engine.build_kv_manifest(

@@ -354,6 +354,24 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
         cache fast-path and the JIT compile are both handled by the shared
         :class:`KernelCompiler`.
         """
+        # A validated PyPTO READY artifact may be supplied for offline serving
+        # and performance runs.  This is intentionally explicit per stage: the
+        # runtime loader still validates distributed metadata and chip binaries,
+        # and a missing path falls back to the normal persistent JIT cache.
+        env_name = f"PYPTO_QWEN3_{name.removesuffix('_fwd').upper()}_ARTIFACT"
+        artifact_dir = os.environ.get(env_name)
+        if artifact_dir:
+            from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+            path = Path(artifact_dir).expanduser().resolve()
+            if not (path / "distributed_meta.json").is_file():
+                raise FileNotFoundError(f"{env_name} must point to a READY distributed artifact: {path}")
+            compiled = DistributedCompiledProgram.from_dir(path)
+            return _L3Callable(
+                compiled=compiled,
+                name=name,
+                aicpu_thread_num=self._compiler._run_config.distributed_config.aicpu_thread_num,
+            )
         return self._compiler.compile(name, jit_fn)
 
     @classmethod
