@@ -13,11 +13,29 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from pypto_serving.model.qwen.npu_executor import Qwen314BPyptoExecutor as PyptoExecutor
+from pypto_serving.model.qwen.npu_executor import (
+    Qwen314BPyptoExecutor as PyptoExecutor,
+    _validate_qwen3_max_seq_abi,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
 QWEN3_KERNEL_DIR = ROOT / "pypto-lib" / "models" / "qwen3" / "14b"
+
+
+def test_qwen_prefill_and_decode_share_long_context_abi():
+    prefill = SimpleNamespace(MAX_SEQ=32768)
+    decode = SimpleNamespace(MAX_SEQ=32768)
+    assert _validate_qwen3_max_seq_abi(prefill, decode, 32768) == 32768
+
+
+def test_qwen_long_context_abi_rejects_prefill_decode_mismatch():
+    with pytest.raises(ValueError, match="prefill/decode MAX_SEQ ABI mismatch"):
+        _validate_qwen3_max_seq_abi(
+            SimpleNamespace(MAX_SEQ=4096),
+            SimpleNamespace(MAX_SEQ=32768),
+            32768,
+        )
 
 
 def test_qwen_compile_uses_current_distributed_config_interface(monkeypatch):

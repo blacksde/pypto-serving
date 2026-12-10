@@ -39,6 +39,33 @@ _QWEN14B_PAGE_SIZE = 128
 _QWEN14B_TOPK_SELECT_K = 32
 
 
+def _validate_qwen3_max_seq_abi(prefill_kernel: object, decode_kernel: object, runtime_max_seq: int) -> int:
+    """Validate the shared compile-time sequence bound for Qwen3 kernels.
+
+    Prefill and decode both index the same RoPE/page address space.  A mismatch
+    can pass model startup and fail only when a late long-context prefill chunk
+    reaches an address outside the prefill specialization, so reject it before
+    uploading weights or allocating the KV pool.
+    """
+    decode_max_seq = int(getattr(decode_kernel, "MAX_SEQ", 4096))
+    prefill_max_seq = int(getattr(prefill_kernel, "MAX_SEQ", 4096))
+    if prefill_max_seq != decode_max_seq:
+        raise ValueError(
+            "Qwen3-14B prefill/decode MAX_SEQ ABI mismatch: "
+            f"prefill={prefill_max_seq}, decode={decode_max_seq}. "
+            "Set PTO2_MANUAL_MAX_SEQ consistently and rebuild both kernels."
+        )
+    if int(runtime_max_seq) > decode_max_seq:
+        raise ValueError(
+            f"max_model_len {runtime_max_seq} exceeds the kernel's "
+            f"compile-time MAX_SEQ {decode_max_seq} (config.py). The decode/prefill "
+            "kernels precompute MAX_CTX_BLOCKS, NUM_PAGES, and rope table sizes from "
+            "MAX_SEQ; a larger runtime value silently produces wrong attention and "
+            "out-of-bounds rope reads. Rebuild the kernel with a larger MAX_SEQ."
+        )
+    return decode_max_seq
+
+
 def _kernel_batch_pad(kernel_module: object) -> tuple[int, bool]:
     """Return ``(padded row count, module predates the BATCH_PAD rename)``.
 
@@ -206,15 +233,11 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
         self._validate_supported_shape(model)
         kernel_batch = model.runtime.max_batch_size
 
-        kernel_max_seq = int(getattr(qwen3_decode_fwd, "MAX_SEQ", 4096))
-        if model.runtime.max_seq_len > kernel_max_seq:
-            raise ValueError(
-                f"max_model_len {model.runtime.max_seq_len} exceeds the kernel's "
-                f"compile-time MAX_SEQ {kernel_max_seq} (config.py). The decode/prefill "
-                "kernels precompute MAX_CTX_BLOCKS, NUM_PAGES, and rope table sizes from "
-                "MAX_SEQ; a larger runtime value silently produces wrong attention and "
-                "out-of-bounds rope reads. Rebuild the kernel with a larger MAX_SEQ."
-            )
+        kernel_max_seq = _validate_qwen3_max_seq_abi(
+            qwen3_prefill_fwd,
+            qwen3_decode_fwd,
+            model.runtime.max_seq_len,
+        )
 
         decode_batch_pad, decode_batch_is_dynamic = _kernel_batch_pad(qwen3_decode_fwd)
         if decode_batch_is_dynamic:
