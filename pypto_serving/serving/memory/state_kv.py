@@ -448,6 +448,11 @@ class StateKVManager:
             entry = self._states.get(state_id)
             if entry is None:
                 return {"state_id": state_id, "status": "missing"}
+            # A close request must not discard the request-to-state mapping:
+            # doing so would leak request refs when the active request later
+            # finishes.  The caller should detach/finish requests first.
+            if entry.request_ids:
+                raise StateKVError("state_has_active_requests")
             for block_id in entry.block_ids:
                 self.cache._release_state_block(self._block(block_id))
             entry.block_ids = ()
@@ -533,6 +538,13 @@ class StateKVManager:
         generation: int | None,
     ) -> None:
         if entry.runtime_epoch != self.cache.runtime_epoch:
+            # A worker restart invalidates every physical page in the old
+            # runtime.  Drop owner refs before fencing the entry so stale
+            # metadata cannot keep old allocator pages pinned.
+            for block_id in entry.block_ids:
+                self.cache._release_state_block(self._block(block_id))
+            entry.block_ids = ()
+            entry.owner_ref_count = 0
             entry.status = "evicted"
             raise StateKVError("runtime_epoch_mismatch")
         if state_epoch is not None and int(state_epoch) != entry.state_epoch:

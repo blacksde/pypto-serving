@@ -438,3 +438,18 @@ def test_server_exposes_state_reconcile_endpoint_handler():
         )
     )
     assert json.loads(response.body) == {"changed_state_ids": ["agent"], "count": 1}
+
+
+def test_server_state_release_returns_conflict_for_active_request():
+    class _Engine:
+        def state_release(self, state_id):
+            assert state_id == "agent-active"
+            raise ValueError("state_has_active_requests")
+
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+    response = asyncio.run(server._state_release("agent-active"))
+    assert response.status_code == 409
+    assert json.loads(response.body) == {
+        "status": "error",
+        "reason": "state_has_active_requests",
+    }

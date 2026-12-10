@@ -123,6 +123,38 @@ def test_state_clear_turns_resident_state_into_safe_miss():
     assert cache.attach_state_request("agent-3", "request-after-clear")["accepted"] is False
 
 
+def test_release_state_rejects_active_request_without_leaking_request_mapping():
+    cache, physical = _resident_cache(blocks=1)
+    cache.open_state("agent-active")
+    cache.publish_state("agent-active", [physical[0].block_id], logical_length=2)
+    cache.release_blocks_by_ids([physical[0].block_id])
+
+    resumed = cache.attach_state_request("agent-active", "request-active")
+    assert resumed["accepted"] is True
+    with pytest.raises(StateKVError, match="state_has_active_requests"):
+        cache.release_state("agent-active")
+
+    cache.detach_state_request("request-active", resumed["block_ids"])
+    released = cache.release_state("agent-active")
+    assert released["status"] == "released"
+    assert physical[0].ref_cnt == 0
+
+
+def test_runtime_epoch_fence_releases_stale_state_owner_refs():
+    cache, physical = _resident_cache(blocks=1)
+    cache.open_state("agent-runtime")
+    cache.publish_state("agent-runtime", [physical[0].block_id], logical_length=2)
+    cache.release_blocks_by_ids([physical[0].block_id])
+    cache._runtime_epoch = "new-runtime"
+
+    with pytest.raises(StateKVError, match="runtime_epoch_mismatch"):
+        cache.attach_state_request("agent-runtime", "request-runtime")
+    snapshot = cache.state_snapshot("agent-runtime")
+    assert snapshot["status"] == "evicted"
+    assert snapshot["block_ids"] == []
+    assert physical[0].ref_cnt == 0
+
+
 def test_state_reconcile_accepts_local_snapshot_mapping_without_false_partial():
     cache, physical = _resident_cache(blocks=1)
     cache.open_state("agent-reconcile")

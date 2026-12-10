@@ -358,13 +358,23 @@ class ServingServer:
         evict = getattr(self.engine, "state_evict", None)
         if evict is None:
             return JSONResponse({"enabled": False}, status_code=404)
-        return JSONResponse(evict(state_id, reason=request.reason))
+        try:
+            return JSONResponse(evict(state_id, reason=request.reason))
+        except ValueError as error:
+            return JSONResponse({"status": "error", "reason": str(error)}, status_code=409)
 
     async def _state_release(self, state_id: str) -> JSONResponse:
         release = getattr(self.engine, "state_release", None)
         if release is None:
             return JSONResponse({"enabled": False}, status_code=404)
-        return JSONResponse(release(state_id))
+        try:
+            return JSONResponse(release(state_id))
+        except ValueError as error:
+            # A state with an attached request cannot be closed safely.  Keep
+            # the request mapping intact and let the caller retry after the
+            # request has detached, rather than turning a ref leak into a
+            # successful HTTP response.
+            return JSONResponse({"status": "error", "reason": str(error)}, status_code=409)
 
     async def _metrics(self) -> Response:
         return Response(
