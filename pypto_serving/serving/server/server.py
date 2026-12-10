@@ -485,16 +485,33 @@ class ServingServer:
             full_text = ""
             finish_reason = ""
             usage = None
+            final_output = None
             async for output in self.engine.add_request(request_id, request.prompt, config):
                 if output.text:
                     full_text = output.text
                 if output.finished:
+                    final_output = output
                     finish_reason = self._map_finish_reason(output.finish_reason)
                     usage = ResponseUsage(
                         prompt_tokens=output.prompt_tokens,
                         completion_tokens=output.completion_tokens,
                         total_tokens=output.prompt_tokens + output.completion_tokens,
                     )
+
+            # A worker failure is represented by a terminal TokenOutput with
+            # ``finish_reason=error``.  Preserve the HTTP failure contract for
+            # completions as well as chat completions so benchmark runners do
+            # not record an empty HTTP 200 as a successful long-context run.
+            if final_output is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="inference ended without a terminal output",
+                )
+            if final_output.finish_reason == "error":
+                raise HTTPException(
+                    status_code=503,
+                    detail="inference worker failed while serving the request",
+                )
 
             response = CompletionResponse(
                 id=request_id,
