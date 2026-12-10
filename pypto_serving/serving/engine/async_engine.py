@@ -2221,6 +2221,17 @@ class AsyncLLMEngine:
     def state_open(self, state_id: str, **kwargs) -> dict:
         return self.kv_cache_manager.open_state(state_id, **kwargs)
 
+    def state_record_phase_spans(self, state_id: str, spans, **kwargs) -> dict:
+        return self.kv_cache_manager.record_state_phase_spans(state_id, spans, **kwargs)
+
+    def state_record_query(self, state_id: str, phase: str, logical_position: int, **kwargs) -> dict:
+        return self.kv_cache_manager.record_state_query(
+            state_id, phase, logical_position, **kwargs
+        )
+
+    def state_retention_plan(self, state_id: str, **kwargs) -> tuple[int, ...]:
+        return self.kv_cache_manager.state_retention_plan(state_id, **kwargs)
+
     def state_snapshot(self, state_id: str | None = None) -> dict:
         return self.kv_cache_manager.state_snapshot(state_id)
 

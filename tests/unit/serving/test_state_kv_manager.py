@@ -259,3 +259,23 @@ def test_abort_releases_request_ref_without_publishing_or_evicting_state():
     assert state["owner_ref_count"] == 1
     assert physical[0].ref_cnt == 1
     assert request.request_id not in scheduler.requests
+
+
+def test_state_phase_metadata_builds_page_aligned_retention_plan():
+    cache, physical = _resident_cache(blocks=4, block_size=2)
+    cache.open_state(
+        "agent-phase",
+        policy="agentkv-stageq",
+        kv_budget_tokens=3,
+        phase_spans=[{"phase": "system", "start": 0, "end": 2}],
+    )
+    cache.record_state_query("agent-phase", "tool", 3, score=10.0, step=1)
+    cache.record_state_query("agent-phase", "think", 6, score=1.0, step=2)
+    positions = cache.state_retention_plan("agent-phase", logical_length=8)
+
+    # block_size=2 makes the logical budget 3 align to 4 tokens.
+    assert len(positions) == 4
+    assert positions == tuple(sorted(positions))
+    snapshot = cache.state_snapshot("agent-phase")
+    assert snapshot["phase_spans"] == [{"phase": "system", "start": 0, "end": 2}]
+    assert snapshot["query_ring"]["tool"][0]["logical_position"] == 3

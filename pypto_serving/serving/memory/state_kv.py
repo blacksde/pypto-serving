@@ -21,6 +21,13 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Iterable
 
+from .phase_query import (
+    PhaseQueryRing,
+    PhaseSpan,
+    normalize_phase_spans,
+    select_retained_positions,
+)
+
 if TYPE_CHECKING:
     from .kv_cache import KVCacheBlock, KvCacheManager
 
@@ -60,6 +67,8 @@ class StateKVEntry:
     kv_budget_tokens: int | None = None
     owner_ref_count: int = 0
     last_access_ns: int = field(default_factory=time.monotonic_ns)
+    phase_spans: tuple[PhaseSpan, ...] = ()
+    query_ring: PhaseQueryRing = field(default_factory=PhaseQueryRing, repr=False)
     request_ids: set[str] = field(default_factory=set, repr=False)
 
     @property
@@ -89,6 +98,11 @@ class StateKVEntry:
             "retained_length": self.retained_length,
             "resident": self.resident,
             "last_access_ns": self.last_access_ns,
+            "phase_spans": [
+                {"phase": span.phase, "start": span.start, "end": span.end}
+                for span in self.phase_spans
+            ],
+            "query_ring": self.query_ring.snapshot(),
         }
 
 
@@ -131,6 +145,7 @@ class StateKVManager:
         generation: int | None = None,
         policy: str = "identity",
         kv_budget_tokens: int | None = None,
+        phase_spans: Iterable[PhaseSpan | dict] | None = None,
     ) -> dict:
         """Create or validate a state and return its address-free snapshot."""
         self._require_enabled()
@@ -150,6 +165,7 @@ class StateKVManager:
                     cache_namespace=self.cache.cache_namespace,
                     policy=policy,
                     kv_budget_tokens=kv_budget_tokens,
+                    phase_spans=normalize_phase_spans(phase_spans),
                 )
                 self._states[state_id] = entry
                 self._emit("state_opened", entry)
@@ -159,8 +175,75 @@ class StateKVManager:
                     entry.policy = policy
                 if kv_budget_tokens is not None:
                     entry.kv_budget_tokens = kv_budget_tokens
+                if phase_spans is not None:
+                    entry.phase_spans = normalize_phase_spans(phase_spans)
                 entry.last_access_ns = time.monotonic_ns()
             return entry.snapshot()
+
+    def record_phase_spans(
+        self,
+        state_id: str,
+        spans: Iterable[PhaseSpan | dict],
+        *,
+        state_epoch: int | None = None,
+        generation: int | None = None,
+    ) -> dict:
+        """Attach validated logical phase boundaries to a state."""
+        self._require_enabled()
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                raise StateKVError("state_missing")
+            self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
+            entry.phase_spans = normalize_phase_spans(spans)
+            entry.last_access_ns = time.monotonic_ns()
+            return entry.snapshot()
+
+    def record_query(
+        self,
+        state_id: str,
+        phase: str,
+        logical_position: int,
+        *,
+        score: float | None = None,
+        step: int = 0,
+        state_epoch: int | None = None,
+        generation: int | None = None,
+    ) -> dict:
+        """Record one bounded Stage-Q representative for a state."""
+        self._require_enabled()
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                raise StateKVError("state_missing")
+            self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
+            entry.query_ring.record(phase, logical_position, score=score, step=step)
+            entry.last_access_ns = time.monotonic_ns()
+            return entry.snapshot()
+
+    def retention_plan(
+        self,
+        state_id: str,
+        *,
+        logical_length: int | None = None,
+        candidate_scores: dict[int, float] | None = None,
+    ) -> tuple[int, ...]:
+        """Return logical positions selected by the state's configured policy."""
+        self._require_enabled()
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                raise StateKVError("state_missing")
+            length = entry.logical_length if logical_length is None else int(logical_length)
+            return select_retained_positions(
+                length,
+                entry.kv_budget_tokens,
+                policy=entry.policy,
+                ring=entry.query_ring,
+                phase_spans=entry.phase_spans,
+                candidate_scores=candidate_scores,
+                page_size=self.cache.block_size,
+            )
 
     def attach_request(
         self,
@@ -283,12 +366,17 @@ class StateKVManager:
             new_ids = tuple(dict.fromkeys(int(block_id) for block_id in block_ids))
             for block_id in new_ids:
                 self._require_resident_block(block_id)
-            positions = tuple(
-                int(position)
-                for position in (
-                    retained_positions if retained_positions is not None else range(logical_length)
+            if retained_positions is None:
+                positions = select_retained_positions(
+                    logical_length,
+                    entry.kv_budget_tokens,
+                    policy=entry.policy,
+                    ring=entry.query_ring,
+                    phase_spans=entry.phase_spans,
+                    page_size=self.cache.block_size,
                 )
-            )
+            else:
+                positions = tuple(int(position) for position in retained_positions)
             if positions and any(position < 0 or position >= logical_length for position in positions):
                 raise StateKVError("retained_positions must be within logical_length")
             if (

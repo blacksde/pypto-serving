@@ -501,6 +501,15 @@ class KvCacheManager:
     def state_snapshot(self, state_id: str | None = None) -> dict:
         return self.state_kv_manager.snapshot(state_id)
 
+    def record_state_phase_spans(self, state_id: str, spans, **kwargs) -> dict:
+        return self.state_kv_manager.record_phase_spans(state_id, spans, **kwargs)
+
+    def record_state_query(self, state_id: str, phase: str, logical_position: int, **kwargs) -> dict:
+        return self.state_kv_manager.record_query(state_id, phase, logical_position, **kwargs)
+
+    def state_retention_plan(self, state_id: str, **kwargs) -> tuple[int, ...]:
+        return self.state_kv_manager.retention_plan(state_id, **kwargs)
+
     def reconcile_states(self, snapshot: dict) -> dict:
         return self.state_kv_manager.reconcile(snapshot)
 
