@@ -1426,6 +1426,27 @@ class Scheduler:
         ):
             try:
                 state_epoch = request.state_epoch if request.state_epoch is not None else 0
+                # A generated token stream is exposed to Gateway as assistant
+                # text.  Re-tokenizing that text on the next Responses turn
+                # is not guaranteed to reproduce the exact sampled token
+                # ids (especially for long Qwen3 outputs with special or
+                # reasoning tokens).  Retain only complete pages belonging
+                # to the request prompt in the state owner.  The assistant
+                # output is then rebuilt as ordinary suffix prefill from the
+                # durable history, preserving lossless semantics while still
+                # reusing the long input prefix.
+                prompt_page_count = len(request.prompt_token_ids) // self.kv_cache_manager.block_size
+                retained_tokens = prompt_page_count * self.kv_cache_manager.block_size
+                retained_block_ids = all_block_ids[:prompt_page_count]
+                retained_hashes = request.block_hashes[:prompt_page_count]
+                retained_group_ids = {
+                    name: list(block_ids[:prompt_page_count])
+                    for name, block_ids in request.allocated_group_block_ids.items()
+                }
+                retained_group_hashes = {
+                    name: list(values[:prompt_page_count])
+                    for name, values in request.group_block_hashes.items()
+                }
                 self.kv_cache_manager.open_state(
                     request.state_id,
                     state_epoch=state_epoch,
@@ -1433,13 +1454,13 @@ class Scheduler:
                 )
                 self.kv_cache_manager.publish_state(
                     request.state_id,
-                    [] if has_group_pages else all_block_ids,
-                    logical_length=len(request.all_token_ids),
-                    token_ids=request.all_token_ids,
-                    block_hashes=request.block_hashes,
-                    block_ids_by_group=(request.allocated_group_block_ids if has_group_pages else None),
+                    [] if has_group_pages else retained_block_ids,
+                    logical_length=retained_tokens,
+                    token_ids=request.prompt_token_ids[:retained_tokens],
+                    block_hashes=retained_hashes,
+                    block_ids_by_group=(retained_group_ids if has_group_pages else None),
                     group_partition=(request.cache_partition if has_group_pages else None),
-                    block_hashes_by_group=(request.group_block_hashes if has_group_pages else None),
+                    block_hashes_by_group=(retained_group_hashes if has_group_pages else None),
                     state_epoch=state_epoch,
                     generation=request.state_generation,
                 )
