@@ -363,10 +363,8 @@ class KvCacheManager:
                 "protocol": "pypto-state-kv/1",
                 "ownership": "request+state" if self.enable_state_kv else "request-only",
                 "layout": "contiguous-pages",
-                # Host metadata carries the map, but the current Qwen runner
-                # has no position-id input for sparse compacted pages yet.
-                "logical_position_attention": False,
-                "compaction": "adapter-only",
+                "lossless": True,
+                "partial_eviction": "truncate-to-contiguous-prefix",
             },
         }
 
@@ -493,10 +491,6 @@ class KvCacheManager:
     def publish_state(self, state_id: str, block_ids: Iterable[int], **kwargs) -> dict:
         return self.state_kv_manager.publish_turn(state_id, block_ids, **kwargs)
 
-    def compact_state(self, state_id: str, adapter, **kwargs) -> dict:
-        """Compact a state through the runtime-owned device adapter."""
-        return self.state_kv_manager.compact_state(state_id, adapter, **kwargs)
-
     def park_state(self, state_id: str) -> dict:
         return self.state_kv_manager.park_state(state_id)
 
@@ -508,15 +502,6 @@ class KvCacheManager:
 
     def state_snapshot(self, state_id: str | None = None) -> dict:
         return self.state_kv_manager.snapshot(state_id)
-
-    def record_state_phase_spans(self, state_id: str, spans, **kwargs) -> dict:
-        return self.state_kv_manager.record_phase_spans(state_id, spans, **kwargs)
-
-    def record_state_query(self, state_id: str, phase: str, logical_position: int, **kwargs) -> dict:
-        return self.state_kv_manager.record_query(state_id, phase, logical_position, **kwargs)
-
-    def state_retention_plan(self, state_id: str, **kwargs) -> tuple[int, ...]:
-        return self.state_kv_manager.retention_plan(state_id, **kwargs)
 
     def reconcile_states(self, snapshot: dict) -> dict:
         return self.state_kv_manager.reconcile(snapshot)

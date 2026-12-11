@@ -3,14 +3,14 @@
 # CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. PyPTO Serving is distributed without any warranty.
 
-"""State-owned KV lifetime management.
+"""Lossless state-owned KV lifetime management.
 
-The prefix cache is an address-free, best-effort index.  This module adds the
-second ownership domain required by Stateful API serving: a state keeps a
-reference to its resident pages after the request reference is released.  The
-implementation deliberately only manages metadata and page ownership.  NPU
-compaction and sparse attention are runtime adapters that will be added after
-this lifecycle is stable.
+The state registry owns complete, contiguous cache pages after a request
+finishes.  A state can therefore be attached to a later request and skip the
+already materialized prefix.  Every state operation preserves token order and
+the full history; when a page disappears the manifest is truncated at the
+first missing page and the caller rebuilds the suffix from the durable
+history.
 """
 
 from __future__ import annotations
@@ -20,19 +20,6 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Iterable
-
-from .phase_query import (
-    PhaseQueryRing,
-    PhaseSpan,
-    normalize_phase_spans,
-    select_retained_positions,
-)
-from .compaction import (
-    CompactionError,
-    ContiguousCompactionPlan,
-    StateCompactionAdapter,
-    build_contiguous_plan,
-)
 
 if TYPE_CHECKING:
     from .kv_cache import KVCacheBlock, KvCacheManager
@@ -51,7 +38,6 @@ class StateOwnerRef:
     generation: int
     block_ids: tuple[int, ...]
     logical_length: int
-    retained_positions: tuple[int, ...]
     block_ids_by_group: dict[str, tuple[int, ...]] = field(default_factory=dict)
     group_partition: int | None = None
 
@@ -67,7 +53,6 @@ class StateKVEntry:
     generation: int = 0
     logical_length: int = 0
     logical_token_digest: str = ""
-    retained_positions: tuple[int, ...] = ()
     block_ids: tuple[int, ...] = ()
     block_hashes: tuple[str, ...] = ()
     # Grouped/MTP/EAGLE caches use local IDs within one stable partition.
@@ -75,23 +60,18 @@ class StateKVEntry:
     block_ids_by_group: dict[str, tuple[int, ...]] = field(default_factory=dict)
     block_hashes_by_group: dict[str, tuple[str, ...]] = field(default_factory=dict)
     group_partition: int | None = None
-    logical_position_map: tuple[int, ...] = ()
     status: str = "open"
-    policy: str = "identity"
-    kv_budget_tokens: int | None = None
     owner_ref_count: int = 0
     last_access_ns: int = field(default_factory=time.monotonic_ns)
-    phase_spans: tuple[PhaseSpan, ...] = ()
-    query_ring: PhaseQueryRing = field(default_factory=PhaseQueryRing, repr=False)
     request_ids: set[str] = field(default_factory=set, repr=False)
 
     @property
     def retained_length(self) -> int:
-        return len(self.retained_positions) if self.retained_positions else len(self.block_ids)
+        return self.logical_length
 
     @property
     def resident(self) -> bool:
-        return self.status in {"open", "resident", "parked", "compacting"} and bool(
+        return self.status in {"open", "resident", "parked"} and bool(
             self.block_ids or self.block_ids_by_group
         )
 
@@ -104,7 +84,6 @@ class StateKVEntry:
             "generation": self.generation,
             "logical_length": self.logical_length,
             "logical_token_digest": self.logical_token_digest,
-            "retained_positions": list(self.retained_positions),
             "block_ids": list(self.block_ids),
             "block_hashes": list(self.block_hashes),
             "block_ids_by_group": {
@@ -114,19 +93,11 @@ class StateKVEntry:
                 name: list(block_hashes) for name, block_hashes in self.block_hashes_by_group.items()
             },
             "group_partition": self.group_partition,
-            "logical_position_map": list(self.logical_position_map),
             "status": self.status,
-            "policy": self.policy,
-            "kv_budget_tokens": self.kv_budget_tokens,
             "owner_ref_count": self.owner_ref_count,
             "retained_length": self.retained_length,
             "resident": self.resident,
             "last_access_ns": self.last_access_ns,
-            "phase_spans": [
-                {"phase": span.phase, "start": span.start, "end": span.end}
-                for span in self.phase_spans
-            ],
-            "query_ring": self.query_ring.snapshot(),
         }
 
 
@@ -135,10 +106,8 @@ class StateKVManager:
 
     A state operation is serialized under one lock.  Page ref-count changes
     are delegated to :class:`KvCacheManager`, so the existing allocator keeps
-    its single free-queue invariant.  The manager currently supports a
-    default and grouped page sets. Device compaction is transactional: an
-    adapter copies K/V pages and binds logical positions before the page table
-    is committed.
+    its single free-queue invariant.  The manager supports default and grouped
+    page sets, with one common contiguous prefix boundary for every group.
     """
 
     def __init__(self, cache: "KvCacheManager", *, enabled: bool = False) -> None:
@@ -169,9 +138,6 @@ class StateKVManager:
         *,
         state_epoch: int = 0,
         generation: int | None = None,
-        policy: str = "identity",
-        kv_budget_tokens: int | None = None,
-        phase_spans: Iterable[PhaseSpan | dict] | None = None,
     ) -> dict:
         """Create or validate a state and return its address-free snapshot."""
         self._require_enabled()
@@ -179,8 +145,6 @@ class StateKVManager:
             raise StateKVError("state_id must be a non-empty string")
         if state_epoch < 0:
             raise StateKVError("state_epoch must be non-negative")
-        if kv_budget_tokens is not None and kv_budget_tokens <= 0:
-            raise StateKVError("kv_budget_tokens must be positive")
         with self._lock:
             entry = self._states.get(state_id)
             if entry is None:
@@ -189,87 +153,13 @@ class StateKVManager:
                     state_epoch=int(state_epoch),
                     runtime_epoch=self.cache.runtime_epoch,
                     cache_namespace=self.cache.cache_namespace,
-                    policy=policy,
-                    kv_budget_tokens=kv_budget_tokens,
-                    phase_spans=normalize_phase_spans(phase_spans),
                 )
                 self._states[state_id] = entry
                 self._emit("state_opened", entry)
             else:
                 self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
-                if policy:
-                    entry.policy = policy
-                if kv_budget_tokens is not None:
-                    entry.kv_budget_tokens = kv_budget_tokens
-                if phase_spans is not None:
-                    entry.phase_spans = normalize_phase_spans(phase_spans)
                 entry.last_access_ns = time.monotonic_ns()
             return entry.snapshot()
-
-    def record_phase_spans(
-        self,
-        state_id: str,
-        spans: Iterable[PhaseSpan | dict],
-        *,
-        state_epoch: int | None = None,
-        generation: int | None = None,
-    ) -> dict:
-        """Attach validated logical phase boundaries to a state."""
-        self._require_enabled()
-        with self._lock:
-            entry = self._states.get(state_id)
-            if entry is None:
-                raise StateKVError("state_missing")
-            self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
-            entry.phase_spans = normalize_phase_spans(spans)
-            entry.last_access_ns = time.monotonic_ns()
-            return entry.snapshot()
-
-    def record_query(
-        self,
-        state_id: str,
-        phase: str,
-        logical_position: int,
-        *,
-        score: float | None = None,
-        step: int = 0,
-        state_epoch: int | None = None,
-        generation: int | None = None,
-    ) -> dict:
-        """Record one bounded Stage-Q representative for a state."""
-        self._require_enabled()
-        with self._lock:
-            entry = self._states.get(state_id)
-            if entry is None:
-                raise StateKVError("state_missing")
-            self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
-            entry.query_ring.record(phase, logical_position, score=score, step=step)
-            entry.last_access_ns = time.monotonic_ns()
-            return entry.snapshot()
-
-    def retention_plan(
-        self,
-        state_id: str,
-        *,
-        logical_length: int | None = None,
-        candidate_scores: dict[int, float] | None = None,
-    ) -> tuple[int, ...]:
-        """Return logical positions selected by the state's configured policy."""
-        self._require_enabled()
-        with self._lock:
-            entry = self._states.get(state_id)
-            if entry is None:
-                raise StateKVError("state_missing")
-            length = entry.logical_length if logical_length is None else int(logical_length)
-            return select_retained_positions(
-                length,
-                entry.kv_budget_tokens,
-                policy=entry.policy,
-                ring=entry.query_ring,
-                phase_spans=entry.phase_spans,
-                candidate_scores=candidate_scores,
-                page_size=self.cache.block_size,
-            )
 
     def attach_request(
         self,
@@ -325,13 +215,25 @@ class StateKVManager:
                             "reason": "prompt_proof_mismatch",
                             "hit_tokens": 0,
                         }
-            for block_id in usable_block_ids:
+            for index, block_id in enumerate(usable_block_ids):
                 block = self._block(block_id)
                 if block is None or block.ref_cnt <= 0:
                     for pinned in blocks:
                         self.cache.release(pinned)
-                    self._mark_partial_locked(entry, reason="block_missing")
-                    return {"accepted": False, "reason": "block_missing", "hit_tokens": 0}
+                    self._truncate_to_prefix_locked(entry, index, reason="block_missing")
+                    if index == 0:
+                        return {"accepted": False, "reason": "block_missing", "hit_tokens": 0}
+                    # The valid prefix remains state-owned and is attachable
+                    # for this request; the caller pre-fills the suffix.
+                    usable_block_ids = entry.block_ids
+                    blocks = []
+                    for prefix_id in usable_block_ids:
+                        prefix_block = self._block(prefix_id)
+                        if prefix_block is None or prefix_block.ref_cnt <= 0:
+                            return {"accepted": False, "reason": "block_missing", "hit_tokens": 0}
+                        self.cache._acquire_block_ref(prefix_block)
+                        blocks.append(prefix_block)
+                    break
                 self.cache._acquire_block_ref(block)
                 blocks.append(block)
             entry.request_ids.add(request_id)
@@ -357,8 +259,6 @@ class StateKVManager:
                 "block_ids": [block.block_id for block in blocks],
                 "hit_tokens": len(usable_block_ids) * self.cache.block_size,
                 "logical_length": entry.logical_length,
-                "retained_positions": list(entry.retained_positions),
-                "logical_position_map": self._request_logical_position_map(entry),
             }
 
     def detach_request(self, request_id: str, block_ids: Iterable[int] = ()) -> None:
@@ -386,14 +286,6 @@ class StateKVManager:
 
     def _default_full_page_count(self, entry: StateKVEntry) -> int:
         return min(len(entry.block_ids), entry.logical_length // self.cache.block_size)
-
-    @staticmethod
-    def _request_logical_position_map(entry: StateKVEntry) -> list[int]:
-        """Return only non-identity maps on the request fast path."""
-        positions = entry.logical_position_map or entry.retained_positions
-        if positions == tuple(range(entry.logical_length)):
-            return []
-        return list(positions)
 
     def _validate_group_block_ids(
         self,
@@ -474,11 +366,27 @@ class StateKVManager:
                    for index, expected in enumerate(expected_values)):
                 return {"accepted": False, "reason": "prompt_proof_mismatch", "hit_tokens": 0}
         physical = self._entry_group_physical_ids(entry)
-        if not physical or any(block.ref_cnt <= 0 for block in physical.values()):
-            self._mark_partial_locked(entry, reason="group_block_missing")
+        if not physical:
+            return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
+        page_count = min(len(group_ids) for group_ids in entry.block_ids_by_group.values())
+        valid_pages = page_count
+        for index in range(page_count):
+            page_ids = {
+                name: (ids[index],) for name, ids in entry.block_ids_by_group.items()
+            }
+            page_physical = self._group_physical_ids(page_ids, entry.group_partition)
+            if any(block.ref_cnt <= 0 for block in page_physical.values()):
+                valid_pages = index
+                break
+        if valid_pages < page_count:
+            self._truncate_to_prefix_locked(entry, valid_pages, reason="group_block_missing")
+            if valid_pages == 0:
+                return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
+            physical = self._entry_group_physical_ids(entry)
+            page_count = valid_pages
+        if any(block.ref_cnt <= 0 for block in physical.values()):
             return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
         alignment = self.cache.group_prefix_cache_alignment
-        page_count = min(len(ids) for ids in entry.block_ids_by_group.values())
         hit_tokens = min(page_count * alignment, (entry.logical_length // alignment) * alignment)
         self.cache.adopt_group_request(
             request_id,
@@ -506,8 +414,6 @@ class StateKVManager:
             "group_partition": entry.group_partition,
             "hit_tokens": hit_tokens,
             "logical_length": entry.logical_length,
-            "retained_positions": list(entry.retained_positions),
-            "logical_position_map": self._request_logical_position_map(entry),
         }
 
     def publish_turn(
@@ -517,11 +423,9 @@ class StateKVManager:
         *,
         logical_length: int,
         token_ids: Iterable[int] | None = None,
-        retained_positions: Iterable[int] | None = None,
         block_hashes: Iterable[bytes | str] | None = None,
         state_epoch: int | None = None,
         generation: int | None = None,
-        policy: str | None = None,
         block_ids_by_group: dict[str, Iterable[int]] | None = None,
         group_partition: int | None = None,
         block_hashes_by_group: dict[str, Iterable[bytes | str]] | None = None,
@@ -544,25 +448,16 @@ class StateKVManager:
                 raise StateKVError("state_cannot_mix_default_and_grouped_pages")
             for block_id in new_ids:
                 self._require_resident_block(block_id)
-            if retained_positions is None:
-                positions = select_retained_positions(
-                    logical_length,
-                    entry.kv_budget_tokens,
-                    policy=entry.policy,
-                    ring=entry.query_ring,
-                    phase_spans=entry.phase_spans,
-                    page_size=self.cache.block_size,
-                )
-            else:
-                positions = tuple(int(position) for position in retained_positions)
-            if positions and any(position < 0 or position >= logical_length for position in positions):
-                raise StateKVError("retained_positions must be within logical_length")
-            if (
-                entry.kv_budget_tokens is not None
-                and positions
-                and len(positions) > entry.kv_budget_tokens
-            ):
-                raise StateKVError("retained_positions exceed kv_budget_tokens")
+            # State ownership is lossless: pages must cover the complete
+            # prompt prefix in order.  A final partial page may be retained
+            # for publication, but attach exposes only complete pages.
+            required_pages = (int(logical_length) + self.cache.block_size - 1) // self.cache.block_size
+            if new_ids and len(new_ids) < required_pages:
+                raise StateKVError("state_manifest_missing_pages")
+            if new_group_ids:
+                group_pages = min(len(ids) for ids in new_group_ids.values())
+                if group_pages < required_pages:
+                    raise StateKVError("group_state_manifest_missing_pages")
 
             old_ids = set(entry.block_ids)
             new_id_set = set(new_ids)
@@ -582,7 +477,6 @@ class StateKVManager:
 
             entry.block_ids = new_ids
             entry.logical_length = int(logical_length)
-            entry.retained_positions = positions
             supplied_hashes = tuple(self._hash_text(value) for value in block_hashes or ())
             entry.block_hashes = tuple(
                 supplied_hashes[index] if index < len(supplied_hashes) else ""
@@ -598,13 +492,10 @@ class StateKVManager:
                 for name in new_group_ids
             }
             entry.logical_token_digest = self._digest(token_ids)
-            entry.logical_position_map = positions
             entry.generation += 1
             entry.status = "resident" if (new_ids or new_group_ids) else "open"
             entry.owner_ref_count = len(new_ids) + sum(len(ids) for ids in new_group_ids.values())
             entry.last_access_ns = time.monotonic_ns()
-            if policy:
-                entry.policy = policy
             self._emit("state_resident", entry)
             return entry.snapshot()
 
@@ -620,112 +511,6 @@ class StateKVManager:
             entry.last_access_ns = time.monotonic_ns()
             self._emit("state_parked", entry)
             return entry.snapshot()
-
-    def compact_state(
-        self,
-        state_id: str,
-        adapter: StateCompactionAdapter,
-        *,
-        retained_positions: Iterable[int] | None = None,
-        state_epoch: int | None = None,
-        generation: int | None = None,
-    ) -> dict:
-        """Copy retained complete pages and atomically publish a new page table.
-
-        Allocation references are temporary until the adapter reports a
-        successful device copy.  A failed copy releases those references and
-        leaves the source generation untouched, which is the required safe
-        fallback for runtimes without sparse logical-position attention.
-        """
-        self._require_enabled()
-        with self._lock:
-            entry = self._states.get(state_id)
-            if entry is None:
-                raise StateKVError("state_missing")
-            self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
-            if entry.block_ids_by_group:
-                raise StateKVError("grouped_compaction_not_supported")
-            if entry.request_ids:
-                raise StateKVError("state_has_active_requests")
-            if not entry.block_ids:
-                raise StateKVError("state_empty")
-            positions = tuple(
-                entry.retained_positions if retained_positions is None
-                else (int(position) for position in retained_positions)
-            )
-            destination = []
-            committed = False
-            failure_emitted = False
-            try:
-                source_ids = tuple(entry.block_ids)
-                entry.status = "compacting"
-                page_count = len(positions) // self.cache.block_size
-                allocated = self.cache.allocate_blocks(page_count)
-                destination = [] if allocated is None else allocated
-                if allocated is None:
-                    raise CompactionError("insufficient_destination_pages")
-                plan = build_contiguous_plan(
-                    state_id=entry.state_id,
-                    generation=entry.generation,
-                    logical_length=entry.logical_length,
-                    retained_positions=positions,
-                    source_block_ids=source_ids,
-                    destination_block_ids=tuple(block.block_id for block in destination),
-                    page_size=self.cache.block_size,
-                )
-                self._emit("state_compaction_started", entry, plan=plan.as_dict())
-                try:
-                    adapter.copy_contiguous(plan)
-                except Exception as error:  # noqa: BLE001 - adapter is a device boundary
-                    for block in destination:
-                        self.cache.release(block)
-                    entry.status = "resident"
-                    self._emit(
-                        "state_compaction_failed", entry,
-                        reason=type(error).__name__,
-                    )
-                    failure_emitted = True
-                    raise CompactionError("device_copy_failed") from error
-
-                # Commit new ownership before dropping the old generation.
-                for block in destination:
-                    self.cache._retain_state_block(block)
-                    self.cache.release(block)  # transfer temporary request ref
-                for block_id in source_ids:
-                    self.cache._release_state_block(self._block(block_id))
-                source_hashes = entry.block_hashes
-                entry.block_ids = tuple(block.block_id for block in destination)
-                entry.block_hashes = tuple(
-                    source_hashes[position // self.cache.block_size]
-                    if position // self.cache.block_size < len(source_hashes) else ""
-                    for position in positions[:: self.cache.block_size]
-                )
-                entry.retained_positions = positions
-                entry.logical_position_map = positions
-                entry.owner_ref_count = len(destination)
-                entry.generation += 1
-                entry.status = "resident"
-                entry.last_access_ns = time.monotonic_ns()
-                committed = True
-                self._emit(
-                    "state_compacted", entry,
-                    source_generation=plan.source_generation,
-                    plan=plan.as_dict(),
-                )
-                return entry.snapshot()
-            except Exception:
-                if not committed and destination:
-                    for block in destination:
-                        if block.ref_cnt > 0 and block.state_ref_cnt == 0:
-                            self.cache.release(block)
-                if not committed and not failure_emitted:
-                    self._emit(
-                        "state_compaction_failed", entry,
-                        reason="plan_or_allocation_error",
-                    )
-                if entry.status == "compacting":
-                    entry.status = "resident"
-                raise
 
     def evict_state(self, state_id: str, *, reason: str = "pressure") -> dict:
         """Drop state owner refs and make the state a safe miss."""
@@ -794,8 +579,6 @@ class StateKVManager:
         entry.block_ids_by_group = {}
         entry.block_hashes_by_group = {}
         entry.group_partition = None
-        entry.retained_positions = ()
-        entry.logical_position_map = ()
         entry.owner_ref_count = 0
         entry.status = "evicted"
         entry.generation += 1
@@ -803,24 +586,32 @@ class StateKVManager:
         self._emit("state_evicted", entry, reason=reason)
         return entry.snapshot()
 
-    def _mark_partial_locked(self, entry: StateKVEntry, *, reason: str) -> None:
-        """Drop all state ownership after a partial physical page loss."""
-        for block_id in entry.block_ids:
+    def _truncate_to_prefix_locked(self, entry: StateKVEntry, page_count: int, *, reason: str) -> None:
+        """Keep the longest resident complete prefix after page loss."""
+        page_count = max(0, int(page_count))
+        old_default = entry.block_ids
+        for block_id in old_default[page_count:]:
             self.cache._release_state_block(self._block(block_id))
-        for block in self._entry_group_physical_ids(entry).values():
-            self.cache._release_state_block(block)
-        entry.block_ids = ()
-        entry.block_hashes = ()
-        entry.block_ids_by_group = {}
-        entry.block_hashes_by_group = {}
-        entry.group_partition = None
-        entry.retained_positions = ()
-        entry.logical_position_map = ()
-        entry.owner_ref_count = 0
-        entry.status = "partial"
+        entry.block_ids = old_default[:page_count]
+        entry.block_hashes = entry.block_hashes[:page_count]
+        old_group = entry.block_ids_by_group
+        if old_group:
+            for name, ids in old_group.items():
+                for block_id in ids[page_count:]:
+                    for value in self._group_physical_ids({name: (block_id,)}, entry.group_partition).values():
+                        self.cache._release_state_block(value)
+            entry.block_ids_by_group = {name: ids[:page_count] for name, ids in old_group.items()}
+            entry.block_hashes_by_group = {
+                name: hashes[:page_count]
+                for name, hashes in entry.block_hashes_by_group.items()
+            }
+        alignment = self.cache.group_prefix_cache_alignment if old_group else self.cache.block_size
+        entry.logical_length = min(entry.logical_length, page_count * alignment)
+        entry.owner_ref_count = len(entry.block_ids) + sum(len(ids) for ids in entry.block_ids_by_group.values())
+        entry.status = "resident" if entry.owner_ref_count else "partial"
         entry.generation += 1
         entry.last_access_ns = time.monotonic_ns()
-        self._emit("state_partial", entry, reason=reason)
+        self._emit("state_partial", entry, reason=reason, valid_prefix_pages=page_count)
 
     def release_state(self, state_id: str) -> dict:
         """Explicitly close a state and release all resident page refs."""
@@ -843,8 +634,6 @@ class StateKVManager:
             entry.block_ids_by_group = {}
             entry.block_hashes_by_group = {}
             entry.group_partition = None
-            entry.retained_positions = ()
-            entry.logical_position_map = ()
             entry.owner_ref_count = 0
             entry.request_ids.clear()
             entry.status = "released"
@@ -884,7 +673,7 @@ class StateKVManager:
         changed = []
         with self._lock:
             for state_id, entry in self._states.items():
-                if entry.status not in {"resident", "parked", "compacting"}:
+                if entry.status not in {"resident", "parked"}:
                     continue
                 remote = remote_states.get(state_id)
                 reason = None
@@ -939,8 +728,6 @@ class StateKVManager:
             entry.block_ids_by_group = {}
             entry.block_hashes_by_group = {}
             entry.group_partition = None
-            entry.retained_positions = ()
-            entry.logical_position_map = ()
             entry.owner_ref_count = 0
             entry.status = "evicted"
             raise StateKVError("runtime_epoch_mismatch")

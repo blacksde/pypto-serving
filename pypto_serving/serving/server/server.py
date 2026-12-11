@@ -169,8 +169,6 @@ class StateOpenRequest(BaseModel):
     state_epoch: int = Field(default=0, ge=0)
     generation: int | None = Field(default=None, ge=0)
     policy: str = "identity"
-    kv_budget_tokens: int | None = Field(default=None, gt=0)
-    phase_spans: list[dict] | None = None
 
 
 class StateEvictRequest(BaseModel):
@@ -334,8 +332,6 @@ class ServingServer:
                 state_epoch=request.state_epoch,
                 generation=request.generation,
                 policy=request.policy,
-                kv_budget_tokens=request.kv_budget_tokens,
-                phase_spans=request.phase_spans,
             )
         )
 

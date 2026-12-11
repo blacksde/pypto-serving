@@ -505,8 +505,6 @@ class PrefillBatch:
     state_write_block_ids_by_group: list[dict[str, list[int]]] = field(default_factory=list)
     checkpoint_block_ids_by_group: list[dict[str, dict[int, int]]] = field(default_factory=list)
     cache_partitions: list[int | None] = field(default_factory=list)
-    # Per-request compact-state logical positions; empty rows are identity maps.
-    logical_position_maps: list[list[int]] = field(default_factory=list)
     # Opaque request-local generation constraints, interpreted only by capable runners.
     constraint_states: dict[str, object] = field(default_factory=dict)
     stop_token_masks: dict[str, StopTokenMask] = field(default_factory=dict)
@@ -548,7 +546,6 @@ class DecodeBatch:
     block_ids: list[list[int]] = field(default_factory=list)
     block_ids_by_group: list[dict[str, list[int]]] = field(default_factory=list)
     cache_partitions: list[int | None] = field(default_factory=list)
-    logical_position_maps: list[list[int]] = field(default_factory=list)
     constraint_states: dict[str, object] = field(default_factory=dict)
     stop_token_masks: dict[str, StopTokenMask] = field(default_factory=dict)
     # Requests with preinitialized target cache that still require local model

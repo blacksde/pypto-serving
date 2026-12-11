@@ -36,7 +36,6 @@ def pack_prefill_batch(
     state_write_block_ids_by_group: Sequence[dict[str, list[int]]] = (),
     checkpoint_block_ids_by_group: Sequence[dict[str, dict[int, int]]] = (),
     cache_partitions: Sequence[int | None] = (),
-    logical_position_maps: Sequence[Sequence[int]] = (),
 ) -> PrefillBatch:
     """Pack request chunks and optionally look up all host embeddings once."""
     chunk_lens = [len(chunk) for chunk in token_chunks]
@@ -74,5 +73,4 @@ def pack_prefill_batch(
         state_write_block_ids_by_group=list(state_write_block_ids_by_group),
         checkpoint_block_ids_by_group=list(checkpoint_block_ids_by_group),
         cache_partitions=list(cache_partitions),
-        logical_position_maps=[list(row) for row in logical_position_maps],
     )

@@ -198,10 +198,6 @@ class Request:
     state_generation: int | None = None
     state_kv_attached: bool = False
     state_group_kv_attached: bool = False
-    state_kv_policy: str = "identity"
-    # Sparse state rows are accepted only by runners advertising logical
-    # position attention; an empty map is the identity layout.
-    logical_position_map: list[int] = field(default_factory=list)
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -1088,10 +1084,6 @@ class Scheduler:
                 request.num_computed_tokens += scheduled.num_new_tokens
                 try:
                     self._cache_completed_blocks(request)
-                    self.kv_cache_manager.checkpoint_writer.complete(
-                        request.request_id, request.group_block_hashes, request.num_computed_tokens,
-                        scheduled.checkpoint_plan,
-                    )
                 finally:
                     self._release_scheduled_group_blocks(scheduled)
                 if request.num_computed_tokens < request.num_prefill_tokens:
@@ -1212,11 +1204,8 @@ class Scheduler:
                         scheduled.cache_partition,
                         request_id=request.request_id,
                         valid_from=request.group_cache_valid_from,
-                        checkpoint_boundary=request.group_checkpoint_boundary,
+                        checkpoint_boundary=None,
                     )
-                )
-                self.kv_cache_manager.checkpoint_writer.complete(
-                    request.request_id, request.group_block_hashes, confirmed_tokens, scheduled.checkpoint_plan,
                 )
             else:
                 self._cache_completed_blocks(request, confirmed_tokens)
@@ -1266,23 +1255,9 @@ class Scheduler:
         self._release_scheduled_group_blocks(scheduled)
 
     def _prepare_checkpoint(self, scheduled, num_new, output) -> bool:
-        request = scheduled.request
-        if not self.kv_cache_manager.has_groups or request.group_checkpoint_boundary is None:
-            return True
-        try:
-            scheduled.checkpoint_plan = self.kv_cache_manager.checkpoint_writer.prepare(
-                request.request_id, request.num_computed_tokens, request.num_computed_tokens + num_new,
-                request.num_prompt_tokens, request.group_checkpoint_boundary,
-                request.group_shared_prefix_boundary, self.config.prefix_cache_retention_interval,
-                request.allocated_group_block_ids, scheduled.read_block_ids_by_group,
-            )
-        except Exception as error:
-            self._release_scheduled_group_blocks(scheduled)
-            self._release_waiting_prefix_blocks(request)
-            request.status = RequestStatus.FINISHED_ABORTED
-            self.requests.pop(request.request_id, None)
-            output.rejected_requests[request.request_id] = f"Checkpoint preparation failed: {error}"
-            return False
+        # Lossless state KV never creates rolling sparse checkpoints.  Grouped
+        # requests use their complete current page table and ordinary prefix
+        # cache ownership; this hook remains a compatibility no-op.
         return True
 
     def _check_finish(self, request: Request) -> RequestStatus | None:
@@ -1440,21 +1415,18 @@ class Scheduler:
                     request.state_id,
                     state_epoch=state_epoch,
                     generation=request.state_generation,
-                    policy=request.state_kv_policy,
                 )
                 self.kv_cache_manager.publish_state(
                     request.state_id,
                     [] if has_group_pages else all_block_ids,
                     logical_length=len(request.all_token_ids),
                     token_ids=request.all_token_ids,
-                    retained_positions=range(len(request.all_token_ids)),
                     block_hashes=request.block_hashes,
                     block_ids_by_group=(request.allocated_group_block_ids if has_group_pages else None),
                     group_partition=(request.cache_partition if has_group_pages else None),
                     block_hashes_by_group=(request.group_block_hashes if has_group_pages else None),
                     state_epoch=state_epoch,
                     generation=request.state_generation,
-                    policy=request.state_kv_policy,
                 )
                 self.kv_cache_manager.park_state(request.state_id)
                 state_published = True

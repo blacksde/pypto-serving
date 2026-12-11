@@ -686,12 +686,6 @@ class ReplicaEngineCore:
                             state_id,
                             state_epoch=state_epoch,
                             generation=requested_generation,
-                            policy=str(state_plan.get("kv_policy", "identity")),
-                            kv_budget_tokens=(
-                                int(state_plan["kv_budget"])
-                                if state_plan.get("kv_budget") is not None
-                                else None
-                            ),
                         )
                         if self.kv_cache_manager.has_groups:
                             state_group_hashes = self.kv_cache_manager.compute_group_block_hashes(
@@ -721,27 +715,6 @@ class ReplicaEngineCore:
                                 generation=requested_generation,
                                 block_hashes=state_prompt_hashes,
                             )
-                        # The state manager may have a sparse compacted layout
-                        # even though this runner cannot consume logical
-                        # position IDs yet.  Release the temporary request refs
-                        # and fall back to full history before scheduler
-                        # admission; never reinterpret compact physical slots as
-                        # contiguous RoPE positions.
-                        if (
-                            state_result.get("accepted")
-                            and state_result.get("logical_position_map")
-                            and not self.kv_cache_manager.capability()["state_kv"].get(
-                                "logical_position_attention", False
-                            )
-                        ):
-                            self.kv_cache_manager.detach_state_request(request_id)
-                            logger.info(
-                                "state_kv sparse layout unsupported; falling back "
-                                "to full prefill request_id=%s state_id=%s",
-                                request_id,
-                                state_id,
-                            )
-                            state_result = None
                         request.state_id = target_state_id
                         request.state_source_id = (
                             state_id if target_state_id != state_id else None
@@ -750,7 +723,6 @@ class ReplicaEngineCore:
                         request.state_generation = (
                             requested_generation if target_state_id == state_id else None
                         )
-                        request.state_kv_policy = str(state_plan.get("kv_policy", "identity"))
                         request.group_block_hashes = {
                             name: list(values) for name, values in state_group_hashes.items()
                         }
@@ -774,7 +746,6 @@ class ReplicaEngineCore:
                         request.state_generation = (
                             requested_generation if target_state_id == state_id else None
                         )
-                        request.state_kv_policy = str(state_plan.get("kv_policy", "identity"))
                         request.group_block_hashes = {
                             name: list(values) for name, values in state_group_hashes.items()
                         }
@@ -793,7 +764,6 @@ class ReplicaEngineCore:
                 request.external_prefix_plan = True
                 request.external_prefix_reason = "state_resume"
                 request.external_plan_result = dict(state_result)
-                request.logical_position_map = list(state_result.get("logical_position_map", ()))
                 grouped_state_blocks = state_result.get("block_ids_by_group") or {}
                 if grouped_state_blocks:
                     request.allocated_group_block_ids = {
@@ -1411,7 +1381,6 @@ class ReplicaEngineCore:
                     checkpoint_ends=sr.checkpoint_plan.boundaries if sr.checkpoint_plan else (),
                     state_write_block_ids_by_group=sr.checkpoint_plan.write_blocks if sr.checkpoint_plan else {},
                     checkpoint_block_ids_by_group=sr.checkpoint_plan.publication_blocks if sr.checkpoint_plan else {},
-                    logical_position_map=list(req.logical_position_map),
                 ))
             else:
                 output_ids = req.output_token_ids
@@ -1442,7 +1411,6 @@ class ReplicaEngineCore:
                         for name, block_ids in sr.block_ids_by_group.items()
                     },
                     cache_partition=sr.cache_partition,
-                    logical_position_map=list(req.logical_position_map),
                 ))
 
         return StepCommand(
@@ -2276,17 +2244,6 @@ class AsyncLLMEngine:
 
     def state_open(self, state_id: str, **kwargs) -> dict:
         return self.kv_cache_manager.open_state(state_id, **kwargs)
-
-    def state_record_phase_spans(self, state_id: str, spans, **kwargs) -> dict:
-        return self.kv_cache_manager.record_state_phase_spans(state_id, spans, **kwargs)
-
-    def state_record_query(self, state_id: str, phase: str, logical_position: int, **kwargs) -> dict:
-        return self.kv_cache_manager.record_state_query(
-            state_id, phase, logical_position, **kwargs
-        )
-
-    def state_retention_plan(self, state_id: str, **kwargs) -> tuple[int, ...]:
-        return self.kv_cache_manager.state_retention_plan(state_id, **kwargs)
 
     def state_snapshot(self, state_id: str | None = None) -> dict:
         return self.kv_cache_manager.state_snapshot(state_id)

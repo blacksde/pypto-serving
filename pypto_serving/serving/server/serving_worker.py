@@ -1196,12 +1196,6 @@ class WorkerProcess:
         return chunks
 
     def _make_prefill_batch(self, scheduled: list[PrefillRequest], runtime_model) -> PrefillBatch:
-        if any(request.logical_position_map for request in scheduled) and not getattr(
-            self.executor, "supports_logical_position_attention", False
-        ):
-            raise RuntimeError(
-                "logical_position_attention is unsupported for compacted state prefill"
-            )
         device = runtime_model.runtime.device
         embedding_lookup = None
         if not self.executor.supports_device_embedding:
@@ -1221,7 +1215,6 @@ class WorkerProcess:
             state_write_block_ids_by_group=[pr.state_write_block_ids_by_group for pr in scheduled],
             checkpoint_block_ids_by_group=[pr.checkpoint_block_ids_by_group for pr in scheduled],
             cache_partitions=[pr.cache_partition for pr in scheduled],
-            logical_position_maps=[pr.logical_position_map for pr in scheduled],
         )
 
     def _bind_prefill_sampling(self, batch: PrefillBatch, scheduled: list[PrefillRequest]) -> None:
@@ -1433,12 +1426,6 @@ class WorkerProcess:
         bind_policy: bool = True,
     ) -> DecodeBatch:
         """Build a decode batch snapshot, optionally resolving prior output tokens."""
-        if any(request.logical_position_map for request in scheduled) and not getattr(
-            self.executor, "supports_logical_position_attention", False
-        ):
-            raise RuntimeError(
-                "logical_position_attention is unsupported for compacted state decode"
-            )
         device = runtime_model.runtime.device
         decode_tokens = (
             [self._resolve_decode_token(dr) for dr in scheduled]
@@ -1472,7 +1459,6 @@ class WorkerProcess:
             block_ids=[dr.block_ids for dr in scheduled],
             block_ids_by_group=[dr.block_ids_by_group for dr in scheduled],
             cache_partitions=[dr.cache_partition for dr in scheduled],
-            logical_position_maps=[dr.logical_position_map for dr in scheduled],
             constraint_states={
                 dr.request_id: state
                 for dr in scheduled
