@@ -385,11 +385,25 @@ class Qwen314BPyptoExecutor(CorePyptoExecutor):
         artifact_dir = os.environ.get(env_name)
         if artifact_dir:
             from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+            from pypto.ir.distributed_compiled_program import DistributedConfig  # noqa: PLC0415
 
             path = Path(artifact_dir).expanduser().resolve()
             if not (path / "distributed_meta.json").is_file():
                 raise FileNotFoundError(f"{env_name} must point to a READY distributed artifact: {path}")
-            compiled = DistributedCompiledProgram.from_dir(path)
+            # READY artifacts may have been produced on another physical NPU.
+            # The chip binaries are portable across identical a2a3 devices,
+            # but the persisted distributed metadata contains the build host's
+            # device id.  Override only the placement while retaining the
+            # artifact's runtime and worker topology; otherwise a single-card
+            # run on a free NPU can unexpectedly attach to an occupied card.
+            recorded = self._compiler._run_config.distributed_config
+            placement = DistributedConfig(
+                device_ids=list(self._device_ids),
+                num_sub_workers=recorded.num_sub_workers,
+                runtime=recorded.runtime,
+                aicpu_thread_num=recorded.aicpu_thread_num,
+            )
+            compiled = DistributedCompiledProgram.from_dir(path, distributed_config=placement)
             return _L3Callable(
                 compiled=compiled,
                 name=name,

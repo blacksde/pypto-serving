@@ -874,8 +874,23 @@ class Scheduler:
         scheduled = max(0, min(needed, limit, self.config.max_seq_len - request.num_computed_tokens))
         if request.is_prefill and request.num_computed_tokens + scheduled < request.num_prompt_tokens:
             # KDA's BF16 recurrence boundaries must stay fixed across dispatches.
-            # Leave arbitrary final tails intact; defer unfinished work when the
-            # remaining shared budget cannot fit one recurrence block.
+            # Keep all non-terminal chunks on recurrence boundaries.  If the
+            # selected chunk would leave a tiny terminal tail, move one
+            # recurrence block into that tail.  Qwen3's long-prefill path has
+            # a separate partial-chunk kernel and can fault for tails smaller
+            # than one 128-token page (for example 14,408 = 14,336 + 72).
+            # The preceding chunk remains at least one full alignment block,
+            # so this preserves token order and total prompt length while
+            # avoiding an unnecessarily small final dispatch.  Short prompts
+            # where no such redistribution is possible retain their natural
+            # terminal tail.
+            remaining = request.num_prompt_tokens - (request.num_computed_tokens + scheduled)
+            alignment = self.config.prefill_chunk_alignment
+            if (
+                0 < remaining < alignment
+                and scheduled >= 2 * alignment
+            ):
+                scheduled -= alignment
             scheduled -= scheduled % self.config.prefill_chunk_alignment
         return scheduled
 

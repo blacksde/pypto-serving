@@ -117,6 +117,39 @@ def test_prefill_alignment_preserves_final_tail_and_single_token_decode(alignmen
     assert not item.is_prefill and item.num_new_tokens == 1
 
 
+def test_prefill_redistributes_tiny_terminal_tail_without_dropping_tokens():
+    """Keep Qwen3 long-prefill tails at least one page when possible.
+
+    14,408 tokens with a 2,048-token budget would otherwise be dispatched as
+    seven 2,048-token chunks plus a 72-token tail.  Move one 128-token
+    recurrence block from the preceding chunk so the final dispatch is 200
+    tokens.  Every token must still be scheduled exactly once.
+    """
+    prompt_len = 14_408
+    scheduler = _prefill_scheduler(
+        num_blocks=256,
+        block_size=128,
+        max_num_scheduled_tokens=2_048,
+        long_prefill_token_threshold=2_048,
+        prefill_chunk_alignment=128,
+        max_seq_len=16_384,
+    )
+    request = Request("qwen-tail", list(range(prompt_len)), max_new_tokens=1)
+    scheduler.add_request(request)
+    chunks = []
+    while request.is_prefill:
+        output = scheduler.schedule()
+        item, = output.scheduled_requests
+        chunks.append((item.num_computed_tokens, item.num_new_tokens))
+        terminal = item.num_computed_tokens + item.num_new_tokens == prompt_len
+        scheduler.update_from_output(output, {request.request_id: [9]} if terminal else {})
+
+    assert chunks[-2:] == [(12_288, 1_920), (14_208, 200)]
+    assert all(length % 128 == 0 for _, length in chunks[:-1])
+    assert sum(length for _, length in chunks) == prompt_len
+    assert [token for start, length in chunks for token in request.prompt_token_ids[start:start + length]] == request.prompt_token_ids
+
+
 @pytest.mark.parametrize("chunk_size", PREFILL_CHUNK_SIZE_CHOICES)
 def test_scheduler_accepts_model_prefill_chunk_size_choices(chunk_size):
     config = SchedulerConfig(
