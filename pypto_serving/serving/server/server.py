@@ -603,13 +603,15 @@ class ServingServer:
             prompt_token_ids = self._incremental_prompt_token_ids(prompt, request.boom_kv_plan)
             logger.info(
                 "state_kv suffix_prompt_tokenize request_id=%s duration_ms=%.3f "
-                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s prompt_digest_cache_hit=%s",
+                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s prompt_digest_cache_hit=%s "
+                "output_token_proof=%s",
                 request_id,
                 (time.perf_counter() - tokenize_started) * 1000.0,
                 prompt_token_ids is not None,
                 len(prompt_token_ids or ()),
                 bool((request.boom_kv_plan or {}).get("_manifest_decode_cache_hit")),
                 bool((request.boom_kv_plan or {}).get("_token_digest_cache_hit")),
+                (request.boom_kv_plan or {}).get("_output_token_proof", "not_present"),
             )
             full_text = ""
             full_reasoning = ""
@@ -778,13 +780,15 @@ class ServingServer:
             prompt_token_ids = self._incremental_prompt_token_ids(prompt, boom_kv_plan)
             logger.info(
                 "state_kv suffix_prompt_tokenize request_id=%s duration_ms=%.3f "
-                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s prompt_digest_cache_hit=%s",
+                "used=%s prompt_tokens=%d manifest_decode_cache_hit=%s prompt_digest_cache_hit=%s "
+                "output_token_proof=%s",
                 request_id,
                 (time.perf_counter() - tokenize_started) * 1000.0,
                 prompt_token_ids is not None,
                 len(prompt_token_ids or ()),
                 bool((boom_kv_plan or {}).get("_manifest_decode_cache_hit")),
                 bool((boom_kv_plan or {}).get("_token_digest_cache_hit")),
+                (boom_kv_plan or {}).get("_output_token_proof", "not_present"),
             )
             outputs = self.engine.add_request(
                 request_id,
@@ -868,6 +872,11 @@ class ServingServer:
         """
         if not isinstance(plan, dict) or plan.get("append_safe") is not True:
             return None
+        # Keep a machine-readable reason for a safe fallback.  This is used
+        # by request logs and makes output-page proof failures distinguishable
+        # from ordinary prompt-only manifests without changing the fallback
+        # semantics.
+        plan["_output_token_proof"] = "not_present"
         # Physical plan validation and block pinning happen once at engine
         # admission.  Re-validating every block here would duplicate the
         # prefix lookup on the hot path.  The canonical string/token boundary
@@ -921,6 +930,54 @@ class ServingServer:
         plan["_manifest_decode_cache_hit"] = manifest_decode_hit
         if not isinstance(canonical, str) or not isinstance(previous_ids, list):
             return None
+        # Output ids are an optional exact proof for reusing pages after the
+        # original prompt.  They are decoded independently from prompt ids so
+        # old manifests remain fully compatible with the prompt-only path.
+        output_ids = plan.get("output_token_ids")
+        output_manifest_cache_hit = False
+        output_encoded = plan.get("output_token_ids_gzip_base64")
+        if not isinstance(output_ids, list) and isinstance(output_encoded, str):
+            if len(output_encoded) > 8_000_000:
+                return None
+            cache_key = "output:" + hashlib.sha256(output_encoded.encode("ascii")).hexdigest()
+            cached_output = self._token_manifest_cache.get(cache_key)
+            if cached_output is not None:
+                self._token_manifest_cache.move_to_end(cache_key)
+                output_ids = cached_output
+                output_manifest_cache_hit = True
+            else:
+                try:
+                    compressed = base64.b64decode(output_encoded, validate=True)
+                    raw = gzip.decompress(compressed)
+                    if len(raw) > 8_000_000:
+                        return None
+                    decoded = json.loads(raw)
+                    if not isinstance(decoded, list):
+                        return None
+                    output_ids = [int(token) for token in decoded]
+                    self._token_manifest_cache[cache_key] = output_ids
+                    self._token_manifest_cache.move_to_end(cache_key)
+                    while len(self._token_manifest_cache) > self._token_manifest_cache_capacity:
+                        self._token_manifest_cache.popitem(last=False)
+                except (ValueError, OSError, json.JSONDecodeError):
+                    return None
+            plan["output_token_ids"] = output_ids
+        if output_ids is not None:
+            plan["_output_token_proof"] = "pending"
+            if not isinstance(output_ids, list) or len(output_ids) > 131_072:
+                return None
+            try:
+                output_ids = [int(token) for token in output_ids]
+            except (TypeError, ValueError):
+                return None
+            output_digest = plan.get("output_token_digest")
+            if isinstance(output_digest, str) and len(output_digest) == 64:
+                payload = json.dumps(output_ids, separators=(",", ":")).encode()
+                if hashlib.sha256(payload).hexdigest() != output_digest:
+                    plan["_output_token_proof"] = "digest_mismatch"
+                    return None
+            plan["output_token_ids"] = output_ids
+            plan["_output_manifest_decode_cache_hit"] = output_manifest_cache_hit
         if len(canonical) > 2_000_000 or len(previous_ids) > 131_072:
             return None
         if isinstance(digest, str) and len(digest) == 64 and not digest_cache_hit:
@@ -959,6 +1016,15 @@ class ServingServer:
                     if prefix_ids[-overlap:] == suffix_ids[:overlap]:
                         suffix_ids = suffix_ids[overlap:]
                         break
+                if output_ids:
+                    # Reusing output pages is enabled only when the exact
+                    # sampled ids occur at the suffix boundary after the
+                    # generation-marker overlap has been removed.  Any
+                    # template variation falls back to prompt-page reuse.
+                    if suffix_ids[: len(output_ids)] != output_ids:
+                        plan["_output_token_proof"] = "suffix_token_mismatch"
+                        return None
+                    plan["_output_token_proof"] = "matched"
         except (TypeError, ValueError, AttributeError):
             return None
         combined = list(prefix_ids)

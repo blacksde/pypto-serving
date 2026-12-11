@@ -741,6 +741,7 @@ class KvCacheManager:
         self,
         prompt_token_ids: Sequence[int],
         *,
+        output_token_ids: Sequence[int] = (),
         prefix_cache_hit_tokens: int = 0,
         block_hashes: Sequence[bytes] = (),
         plan_result: dict | None = None,
@@ -787,6 +788,18 @@ class KvCacheManager:
         # Gateway Rust implementation (compact array, SHA-256).
         digest_payload = json.dumps([int(token) for token in prompt_token_ids], separators=(",", ":")).encode()
         result["prompt_token_digest"] = hashlib.sha256(digest_payload).hexdigest()
+        output_ids = [int(token) for token in output_token_ids]
+        if output_ids:
+            # The output ids are the only lossless proof that a later
+            # Responses rendering can reuse pages beyond the original
+            # prompt.  Text is deliberately not used as a substitute: chat
+            # templates add assistant delimiters and reasoning markers which
+            # can change the token sequence.
+            result["output_token_ids"] = output_ids
+            result["output_token_count"] = len(output_ids)
+            result["output_token_digest"] = hashlib.sha256(
+                json.dumps(output_ids, separators=(",", ":")).encode()
+            ).hexdigest()
         if canonical_prompt is not None:
             # The prompt is the exact, server-rendered chat-template string.
             # It lets the next continuation tokenize only the appended suffix;

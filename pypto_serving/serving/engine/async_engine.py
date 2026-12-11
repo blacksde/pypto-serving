@@ -2266,6 +2266,7 @@ class AsyncLLMEngine:
     ) -> dict:
         return self.kv_cache_manager.build_manifest(
             output.prompt_token_ids,
+            output_token_ids=output.token_ids,
             prefix_cache_hit_tokens=output.prefix_cache_hit_tokens,
             block_hashes=output.prefix_block_hashes,
             plan_result=plan_result,

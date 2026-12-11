@@ -281,6 +281,11 @@ def test_manifest_carries_append_safe_prompt_tokens_and_server_uses_suffix_only(
     assert manifest["canonical_prompt"] == "prefix"
     assert manifest["prompt_token_ids"] == [10, 11]
 
+    with_output = cache.build_manifest([10, 11], output_token_ids=[12, 13])
+    assert with_output["output_token_ids"] == [12, 13]
+    assert with_output["output_token_count"] == 2
+    assert len(with_output["output_token_digest"]) == 64
+
     class _Tokenizer:
         def encode(self, text):
             return [len(text)] if text else []
@@ -300,6 +305,35 @@ def test_manifest_carries_append_safe_prompt_tokens_and_server_uses_suffix_only(
         "prefix+suffix", manifest,
     ) == [10, 11, len("+suffix")]
     assert server._incremental_prompt_token_ids("different", manifest) is None
+
+
+def test_output_token_manifest_requires_exact_suffix_proof():
+    class _Tokenizer:
+        def encode(self, text):
+            return [7, 8, 9, 10] if text == "suffix" else []
+
+    class _Engine:
+        tokenizer = _Tokenizer()
+
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+    output_ids = [7, 8]
+    manifest = {
+        "append_safe": True,
+        "context_mode": "suffix_messages",
+        "canonical_prompt": "ignored",
+        "prompt_token_ids": [1, 2],
+        "output_token_ids": output_ids,
+        "output_token_digest": hashlib.sha256(
+            json.dumps(output_ids, separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
+    assert server._incremental_prompt_token_ids("suffix", manifest) == [1, 2, 7, 8, 9, 10]
+    assert manifest["_output_token_proof"] == "matched"
+
+    mismatch = dict(manifest)
+    mismatch["output_token_ids"] = [8, 7]
+    assert server._incremental_prompt_token_ids("suffix", mismatch) is None
+    assert mismatch["_output_token_proof"] == "digest_mismatch"
 
 
 def test_server_decodes_compressed_prompt_manifest():
