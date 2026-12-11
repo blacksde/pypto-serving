@@ -363,6 +363,10 @@ class KvCacheManager:
                 "protocol": "pypto-state-kv/1",
                 "ownership": "request+state" if self.enable_state_kv else "request-only",
                 "layout": "contiguous-pages",
+                # Host metadata carries the map, but the current Qwen runner
+                # has no position-id input for sparse compacted pages yet.
+                "logical_position_attention": False,
+                "compaction": "adapter-only",
             },
         }
 
@@ -488,6 +492,10 @@ class KvCacheManager:
 
     def publish_state(self, state_id: str, block_ids: Iterable[int], **kwargs) -> dict:
         return self.state_kv_manager.publish_turn(state_id, block_ids, **kwargs)
+
+    def compact_state(self, state_id: str, adapter, **kwargs) -> dict:
+        """Compact a state through the runtime-owned device adapter."""
+        return self.state_kv_manager.compact_state(state_id, adapter, **kwargs)
 
     def park_state(self, state_id: str) -> dict:
         return self.state_kv_manager.park_state(state_id)
@@ -2323,6 +2331,51 @@ class KvCacheManager:
             self._release_group_blocks(pool, partition, self._group_tail(
                 blocks, end if pool.spec.sliding_window is not None else None))
         self._group_request_partitions.pop(request_id, None)
+        self._maintain_group_checkpoints()
+
+    def adopt_group_request(
+        self,
+        request_id: str,
+        block_ids_by_group: dict[str, Iterable[int]],
+        partition: int,
+        *,
+        logical_tokens: int,
+    ) -> None:
+        """Register already-resident state pages as a request grouped table.
+
+        ``StateKVManager.attach_request`` owns the request references.  This
+        method only installs the scheduler-visible table, so it must not
+        increment or decrement any page ref.  Subsequent
+        ``ensure_group_blocks`` calls can append suffix pages to the adopted
+        table and ``release_all_group_requests`` releases the complete table.
+        """
+        if not self._group_pools:
+            raise ValueError("grouped cache is not configured")
+        if set(block_ids_by_group) != set(self._group_pools):
+            raise ValueError("adopted grouped request must include every cache group")
+        if not 0 <= int(partition) < self.group_partition_count:
+            raise ValueError("invalid grouped cache partition")
+        normalized: dict[str, list[KVCacheBlock]] = {}
+        page_counts: set[int] = set()
+        for name, ids in block_ids_by_group.items():
+            pool = self._group_pools[name]
+            blocks: list[KVCacheBlock] = []
+            for block_id in ids:
+                block = pool.block_from_local_id(int(partition), int(block_id))
+                if block.ref_cnt <= 0:
+                    raise ValueError(f"group block {name}:{block_id} is not resident")
+                blocks.append(block)
+            normalized[name] = blocks
+            page_counts.add(len(blocks))
+        if len(page_counts) > 1:
+            raise ValueError("adopted grouped request page counts differ")
+        if request_id in self._group_request_partitions:
+            raise ValueError(f"grouped request {request_id!r} already exists")
+        self._group_request_partitions[request_id] = int(partition)
+        for name, pool in self._group_pools.items():
+            pool.request_partitions[request_id] = int(partition)
+            pool.request_blocks[request_id] = normalized[name]
+            pool.request_logical_blocks[request_id] = int(logical_tokens)
         self._maintain_group_checkpoints()
 
     @property

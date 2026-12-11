@@ -197,7 +197,11 @@ class Request:
     state_epoch: int | None = None
     state_generation: int | None = None
     state_kv_attached: bool = False
+    state_group_kv_attached: bool = False
     state_kv_policy: str = "identity"
+    # Sparse state rows are accepted only by runners advertising logical
+    # position attention; an empty map is the identity layout.
+    logical_position_map: list[int] = field(default_factory=list)
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -347,7 +351,9 @@ class Scheduler:
             # The engine supplied the already validated full hash chain when it
             # acquired the lease.  Keep it for publication and metrics, while
             # preserving the pinned prefix in cached_block_ids.
-            if request.prefix_cache_hit_tokens <= 0 or not request.cached_block_ids:
+            if request.prefix_cache_hit_tokens <= 0 or (
+                not request.cached_block_ids and not request.allocated_group_block_ids
+            ):
                 raise ValueError("external prefix plan has no acquired blocks")
         request.status = RequestStatus.WAITING
         self.waiting.append(request)
@@ -1420,12 +1426,13 @@ class Scheduler:
 
     def _free_request_blocks(self, request: Request) -> None:
         all_block_ids = request.cached_block_ids + request.allocated_block_ids
+        has_group_pages = bool(request.allocated_group_block_ids)
         state_published = False
         if (
             self.kv_cache_manager.enable_state_kv
             and request.state_id
             and request.status is not RequestStatus.FINISHED_ABORTED
-            and all_block_ids
+            and (all_block_ids or has_group_pages)
         ):
             try:
                 state_epoch = request.state_epoch if request.state_epoch is not None else 0
@@ -1437,11 +1444,14 @@ class Scheduler:
                 )
                 self.kv_cache_manager.publish_state(
                     request.state_id,
-                    all_block_ids,
+                    [] if has_group_pages else all_block_ids,
                     logical_length=len(request.all_token_ids),
                     token_ids=request.all_token_ids,
                     retained_positions=range(len(request.all_token_ids)),
                     block_hashes=request.block_hashes,
+                    block_ids_by_group=(request.allocated_group_block_ids if has_group_pages else None),
+                    group_partition=(request.cache_partition if has_group_pages else None),
+                    block_hashes_by_group=(request.group_block_hashes if has_group_pages else None),
                     state_epoch=state_epoch,
                     generation=request.state_generation,
                     policy=request.state_kv_policy,
@@ -1489,6 +1499,12 @@ class Scheduler:
             )
             request.state_kv_attached = False
             cached_ids_to_release = []
+            if request.state_group_kv_attached:
+                # StateKVManager.detach_request releases the complete adopted
+                # grouped request table, including suffix pages allocated after
+                # the initial state hit. Do not release it a second time here.
+                request.allocated_group_block_ids = {}
+                request.state_group_kv_attached = False
         self.kv_cache_manager.release_blocks_by_ids(
             cached_ids_to_release,
             request.allocated_block_ids,

@@ -1,7 +1,9 @@
 import pytest
 
 from pypto_serving.serving.memory.kv_cache import KvCacheManager
+from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.serving.memory.state_kv import StateKVError
+from pypto_serving.serving.memory.compaction import CompactionError
 from pypto_serving.serving.sched.scheduler import Request, RequestStatus, Scheduler, SchedulerConfig
 
 
@@ -226,6 +228,8 @@ def test_state_kv_switch_is_explicit_and_capability_is_address_free():
         "protocol": "pypto-state-kv/1",
         "ownership": "request+state",
         "layout": "contiguous-pages",
+        "logical_position_attention": False,
+        "compaction": "adapter-only",
     }
 
 
@@ -268,7 +272,7 @@ def test_scheduler_releases_source_generation_after_target_publish():
     assert new_block is not None
     request = Request(
         request_id="request-advance",
-        prompt_token_ids=[1, 2, 3, 4],
+        prompt_token_ids=[1, 2, 3, 4, 5, 6],
         max_new_tokens=1,
         cached_block_ids=resumed["block_ids"],
         allocated_block_ids=[new_block[0].block_id],
@@ -333,3 +337,144 @@ def test_state_phase_metadata_builds_page_aligned_retention_plan():
     snapshot = cache.state_snapshot("agent-phase")
     assert snapshot["phase_spans"] == [{"phase": "system", "start": 0, "end": 2}]
     assert snapshot["query_ring"]["tool"][0]["logical_position"] == 3
+
+
+class _CopyAdapter:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.plans = []
+
+    def copy_contiguous(self, plan):
+        self.plans.append(plan)
+        if self.fail:
+            raise RuntimeError("copy failed")
+
+
+def test_state_compaction_commits_new_pages_and_logical_map():
+    cache = KvCacheManager(num_blocks=6, block_size=2, enable_prefix_cache=True, enable_state_kv=True)
+    physical = cache.allocate_blocks(4)
+    assert physical is not None
+    for block, block_hash in zip(physical, cache.compute_block_hashes(list(range(8)))):
+        cache.cache_block(block, block_hash)
+    cache.open_state("compact", policy="agentkv-stageq")
+    cache.publish_state(
+        "compact", [block.block_id for block in physical], logical_length=8,
+        retained_positions=tuple(range(8)),
+    )
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+    adapter = _CopyAdapter()
+    result = cache.compact_state("compact", adapter, retained_positions=(0, 1, 4, 5), generation=1)
+    assert result["generation"] == 2
+    assert result["block_ids"] != [block.block_id for block in physical]
+    assert result["logical_position_map"] == [0, 1, 4, 5]
+    assert len(result["block_ids"]) == 2
+    assert all(block.ref_cnt == 0 for block in physical)
+    assert all(cache.blocks[block_id].state_ref_cnt == 1 for block_id in result["block_ids"])
+    assert adapter.plans[0].source_block_ids == (physical[0].block_id, physical[2].block_id)
+
+
+def test_state_compaction_copy_failure_rolls_back_source_generation():
+    cache = KvCacheManager(num_blocks=4, block_size=2, enable_prefix_cache=True, enable_state_kv=True)
+    physical = cache.allocate_blocks(2)
+    assert physical is not None
+    for block, block_hash in zip(physical, cache.compute_block_hashes([0, 1, 2, 3])):
+        cache.cache_block(block, block_hash)
+    cache.open_state("compact-fail")
+    cache.publish_state("compact-fail", [block.block_id for block in physical], logical_length=4)
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+    before = cache.state_snapshot("compact-fail")
+    with pytest.raises(CompactionError, match="device_copy_failed"):
+        cache.compact_state("compact-fail", _CopyAdapter(fail=True), retained_positions=(0, 1), generation=1)
+    after = cache.state_snapshot("compact-fail")
+    assert after["generation"] == before["generation"]
+    assert after["block_ids"] == before["block_ids"]
+    assert after["status"] == "resident"
+    assert all(cache.blocks[block.block_id].state_ref_cnt == 1 for block in physical)
+
+
+def test_state_compaction_rejects_partial_page_selection_without_leaking_pages():
+    cache, physical = _resident_cache(blocks=4, block_size=2)
+    cache.open_state("compact-invalid")
+    cache.publish_state("compact-invalid", [block.block_id for block in physical], logical_length=4)
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+    with pytest.raises(CompactionError):
+        cache.compact_state("compact-invalid", _CopyAdapter(), retained_positions=(0, 2), generation=1)
+    assert all(block.state_ref_cnt == 1 for block in physical)
+    assert all(block.ref_cnt == 1 for block in physical)
+
+
+def test_grouped_state_owns_and_evicts_all_cache_families():
+    cache = KvCacheManager(enable_prefix_cache=True, enable_state_kv=True)
+    cache.init_groups(
+        (
+            KVCacheGroupSpec("ori", (0,), KVCacheSpec(2, 1), 4, num_blocks=4),
+            KVCacheGroupSpec("mtp", (1,), KVCacheSpec(2, 1), 4, num_blocks=4),
+        ),
+        max_batch_size=1,
+    )
+    tables = cache.ensure_group_blocks("producer", 4, partition=0)
+    cache.open_state("grouped")
+    cache.publish_state(
+        "grouped", [], logical_length=4,
+        block_ids_by_group=tables, group_partition=0,
+        retained_positions=range(4),
+    )
+    cache.release_all_group_requests("producer")
+    result = cache.attach_state_request("grouped", "grouped-request", group_partition=0)
+    assert result["accepted"] is True
+    assert result["hit_tokens"] == 4
+    cache.detach_state_request("grouped-request")
+    cache.evict_state("grouped", reason="test")
+    assert all(block.ref_cnt == 0 for pool in cache._group_pools.values() for block in pool.blocks)
+
+
+def test_grouped_state_adoption_grows_scheduler_table_for_suffix():
+    cache = KvCacheManager(enable_prefix_cache=True, enable_state_kv=True)
+    cache.init_groups(
+        (
+            KVCacheGroupSpec("ori", (0,), KVCacheSpec(2, 1), 8, num_blocks=8),
+            KVCacheGroupSpec("mtp", (1,), KVCacheSpec(2, 1), 8, num_blocks=8),
+        ),
+        max_batch_size=1,
+    )
+    tables = cache.ensure_group_blocks("producer-2", 4, partition=0)
+    cache.open_state("grouped-adopt")
+    cache.publish_state(
+        "grouped-adopt", [], logical_length=4,
+        block_ids_by_group=tables, group_partition=0,
+        retained_positions=range(4),
+    )
+    cache.release_all_group_requests("producer-2")
+    resumed = cache.attach_state_request("grouped-adopt", "suffix-request", group_partition=0)
+    assert resumed["accepted"] is True
+    request = Request(
+        request_id="suffix-request",
+        prompt_token_ids=[1, 2, 3, 4, 5, 6],
+        max_new_tokens=1,
+        num_computed_tokens=resumed["hit_tokens"],
+        allocated_group_block_ids=resumed["block_ids_by_group"],
+        cache_partition=resumed["group_partition"],
+        prefix_cache_hit_tokens=resumed["hit_tokens"],
+        external_prefix_plan=True,
+        state_id="grouped-adopt",
+        state_generation=resumed["generation"],
+        state_kv_attached=True,
+        state_group_kv_attached=True,
+    )
+    scheduler = Scheduler(SchedulerConfig(max_seq_len=16, max_num_scheduled_tokens=16), cache)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.scheduled_requests
+    scheduled = output.scheduled_requests[0]
+    assert len(scheduled.block_ids_by_group["ori"]) == 3
+    assert len(scheduled.block_ids_by_group["mtp"]) == 3
+    scheduler.finish_request(request.request_id, RequestStatus.FINISHED_LENGTH)
+    snapshot = cache.state_snapshot("grouped-adopt")
+    assert snapshot["status"] == "parked"
+    assert len(snapshot["block_ids_by_group"]["ori"]) == 3
+    assert all(
+        block.state_ref_cnt == 1
+        for pool in cache._group_pools.values()
+        for block in pool.blocks
+        if block.ref_cnt > 0
+    )

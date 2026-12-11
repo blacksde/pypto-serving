@@ -84,6 +84,9 @@ class PrefillRequest(msgspec.Struct):
     state_write_block_ids_by_group: dict[str, list[int]] = msgspec.field(default_factory=dict)
     checkpoint_block_ids_by_group: dict[str, dict[int, int]] = msgspec.field(default_factory=dict)
     prefix_cache_hit_tokens: int = 0
+    # Original logical positions for a compacted state.  Empty means the
+    # physical table is identity mapped and existing kernels may be used.
+    logical_position_map: list[int] = msgspec.field(default_factory=list)
 
 
 class DecodeRequest(msgspec.Struct):
@@ -106,6 +109,7 @@ class DecodeRequest(msgspec.Struct):
     # Model-specific grouped cache tables and their stable rank partition.
     block_ids_by_group: dict[str, list[int]] = msgspec.field(default_factory=dict)
     cache_partition: int | None = None
+    logical_position_map: list[int] = msgspec.field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

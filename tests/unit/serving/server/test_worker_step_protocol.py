@@ -59,6 +59,7 @@ def test_step_command_preserves_grouped_cache_metadata_on_preempted_restart():
         output_token_ids=[7, 8],
         num_replay_tokens=2,
         status=RequestStatus.RUNNING,
+        logical_position_map=[0, 1, 128, 129],
     )
     scheduled = ScheduledRequest(
         request=request,
@@ -83,6 +84,33 @@ def test_step_command_preserves_grouped_cache_metadata_on_preempted_restart():
     }
     assert decoded.prefill_requests[0].cache_partition == 2
     assert decoded.prefill_requests[0].read_block_ids_by_group == {"state": {1023: 19, 1024: 7}}
+    assert decoded.prefill_requests[0].logical_position_map == [0, 1, 128, 129]
+
+
+def test_worker_rejects_sparse_logical_positions_without_runner_capability():
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.executor = SimpleNamespace(supports_logical_position_attention=False)
+    sparse_prefill = PrefillRequest(
+        request_id="compact",
+        chunk_tokens=[1],
+        num_computed_tokens=4,
+        block_ids=[0],
+        logical_position_map=[0, 1, 128, 129],
+    )
+    with pytest.raises(RuntimeError, match="logical_position_attention"):
+        worker._make_prefill_batch([sparse_prefill], None)
+
+    sparse_decode = DecodeRequest(
+        request_id="compact",
+        last_token=1,
+        seq_len=5,
+        block_ids=[0],
+        logical_position_map=[0, 1, 128, 129],
+    )
+    with pytest.raises(RuntimeError, match="logical_position_attention"):
+        worker._make_decode_batch([sparse_decode], None, resolve_tokens=False,
+                                  allow_device_greedy_sampling=False,
+                                  allow_device_topk_sampling=False)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])

@@ -693,16 +693,55 @@ class ReplicaEngineCore:
                                 else None
                             ),
                         )
-                        state_prompt_hashes = self.kv_cache_manager.compute_block_hashes(
-                            list(prompt_token_ids)
-                        )
-                        state_result = self.kv_cache_manager.attach_state_request(
-                            state_id,
-                            request_id,
-                            state_epoch=state_epoch,
-                            generation=requested_generation,
-                            block_hashes=state_prompt_hashes,
-                        )
+                        if self.kv_cache_manager.has_groups:
+                            state_group_hashes = self.kv_cache_manager.compute_group_block_hashes(
+                                list(prompt_token_ids)
+                            )
+                            state_prompt_hashes = []
+                            state_result = self.kv_cache_manager.attach_state_request(
+                                state_id,
+                                request_id,
+                                state_epoch=state_epoch,
+                                generation=requested_generation,
+                                block_hashes_by_group=state_group_hashes,
+                                group_partition=(
+                                    int(state_plan["cache_partition"])
+                                    if state_plan.get("cache_partition") is not None else None
+                                ),
+                            )
+                        else:
+                            state_group_hashes = {}
+                            state_prompt_hashes = self.kv_cache_manager.compute_block_hashes(
+                                list(prompt_token_ids)
+                            )
+                            state_result = self.kv_cache_manager.attach_state_request(
+                                state_id,
+                                request_id,
+                                state_epoch=state_epoch,
+                                generation=requested_generation,
+                                block_hashes=state_prompt_hashes,
+                            )
+                        # The state manager may have a sparse compacted layout
+                        # even though this runner cannot consume logical
+                        # position IDs yet.  Release the temporary request refs
+                        # and fall back to full history before scheduler
+                        # admission; never reinterpret compact physical slots as
+                        # contiguous RoPE positions.
+                        if (
+                            state_result.get("accepted")
+                            and state_result.get("logical_position_map")
+                            and not self.kv_cache_manager.capability()["state_kv"].get(
+                                "logical_position_attention", False
+                            )
+                        ):
+                            self.kv_cache_manager.detach_state_request(request_id)
+                            logger.info(
+                                "state_kv sparse layout unsupported; falling back "
+                                "to full prefill request_id=%s state_id=%s",
+                                request_id,
+                                state_id,
+                            )
+                            state_result = None
                         request.state_id = target_state_id
                         request.state_source_id = (
                             state_id if target_state_id != state_id else None
@@ -712,6 +751,9 @@ class ReplicaEngineCore:
                             requested_generation if target_state_id == state_id else None
                         )
                         request.state_kv_policy = str(state_plan.get("kv_policy", "identity"))
+                        request.group_block_hashes = {
+                            name: list(values) for name, values in state_group_hashes.items()
+                        }
                     except (TypeError, ValueError, RuntimeError) as error:
                         logger.info(
                             "state_kv resume unavailable request_id=%s state_id=%s reason=%s",
@@ -733,6 +775,9 @@ class ReplicaEngineCore:
                             requested_generation if target_state_id == state_id else None
                         )
                         request.state_kv_policy = str(state_plan.get("kv_policy", "identity"))
+                        request.group_block_hashes = {
+                            name: list(values) for name, values in state_group_hashes.items()
+                        }
 
             # Resolve the Gateway plan before scheduler admission.  The cache
             # manager pins the exact local blocks and returns a partial hit on
@@ -748,6 +793,15 @@ class ReplicaEngineCore:
                 request.external_prefix_plan = True
                 request.external_prefix_reason = "state_resume"
                 request.external_plan_result = dict(state_result)
+                request.logical_position_map = list(state_result.get("logical_position_map", ()))
+                grouped_state_blocks = state_result.get("block_ids_by_group") or {}
+                if grouped_state_blocks:
+                    request.allocated_group_block_ids = {
+                        name: [int(block_id) for block_id in block_ids]
+                        for name, block_ids in grouped_state_blocks.items()
+                    }
+                    request.cache_partition = state_result.get("group_partition")
+                    request.state_group_kv_attached = True
                 request.cached_block_ids = [
                     int(block_id) for block_id in state_result.get("block_ids", ())
                 ]
@@ -1357,6 +1411,7 @@ class ReplicaEngineCore:
                     checkpoint_ends=sr.checkpoint_plan.boundaries if sr.checkpoint_plan else (),
                     state_write_block_ids_by_group=sr.checkpoint_plan.write_blocks if sr.checkpoint_plan else {},
                     checkpoint_block_ids_by_group=sr.checkpoint_plan.publication_blocks if sr.checkpoint_plan else {},
+                    logical_position_map=list(req.logical_position_map),
                 ))
             else:
                 output_ids = req.output_token_ids
@@ -1387,6 +1442,7 @@ class ReplicaEngineCore:
                         for name, block_ids in sr.block_ids_by_group.items()
                     },
                     cache_partition=sr.cache_partition,
+                    logical_position_map=list(req.logical_position_map),
                 ))
 
         return StepCommand(
