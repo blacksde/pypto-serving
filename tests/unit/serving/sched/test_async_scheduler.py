@@ -147,7 +147,12 @@ def test_prefill_redistributes_tiny_terminal_tail_without_dropping_tokens():
     assert chunks[-2:] == [(12_288, 1_920), (14_208, 200)]
     assert all(length % 128 == 0 for _, length in chunks[:-1])
     assert sum(length for _, length in chunks) == prompt_len
-    assert [token for start, length in chunks for token in request.prompt_token_ids[start:start + length]] == request.prompt_token_ids
+    scheduled_tokens = [
+        token
+        for start, length in chunks
+        for token in request.prompt_token_ids[start : start + length]
+    ]
+    assert scheduled_tokens == request.prompt_token_ids
 
 
 @pytest.mark.parametrize("chunk_size", PREFILL_CHUNK_SIZE_CHOICES)
