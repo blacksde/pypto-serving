@@ -914,7 +914,11 @@ class ServingServer:
                 plan["prompt_token_ids"] = previous_ids
             except (ValueError, OSError, json.JSONDecodeError):
                 return None
-            plan["_manifest_decode_cache_hit"] = manifest_decode_hit
+        # Keep the diagnostic consistent for both cache representations.  A
+        # digest-keyed token manifest is already decoded in memory, so it must
+        # report the same hit as the gzip/base64 path; otherwise benchmark
+        # traces attribute the saved decode work to the fallback path.
+        plan["_manifest_decode_cache_hit"] = manifest_decode_hit
         if not isinstance(canonical, str) or not isinstance(previous_ids, list):
             return None
         if len(canonical) > 2_000_000 or len(previous_ids) > 131_072:
