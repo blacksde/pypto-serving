@@ -1449,7 +1449,7 @@ class KvCacheManager:
         return hashes
 
     def group_history_prefix_hit(self, block_hashes, max_tokens):
-        """Find a shared full-history boundary for sparse state publication."""
+        """Find a shared full-history boundary across configured groups."""
         if not self.enable_prefix_cache:
             return 0
         history = [pool for pool in self._group_pools.values()
@@ -1592,8 +1592,10 @@ class KvCacheManager:
             candidate -= candidate % alignment
             candidate_blocks: dict[str, list[KVCacheBlock | None]] = {}
             if any(self._group_pools[name].spec.is_checkpoint_state for name in selected_names):
-                # State is materialized at sparse publication boundaries, not at
-                # every computed token. Validate only resident joint candidates.
+                # A model-specific rolling state is reusable only at an
+                # explicitly materialized joint boundary. Qwen StateKV does
+                # not configure checkpoint-state groups and follows the
+                # ordinary contiguous-page path below.
                 keys = checkpoint_keys if checkpoint_keys is not None else (
                     self._group_checkpoints.checkpoints if self._group_checkpoints is not None else ())
                 candidates = sorted({key[1] for key in keys

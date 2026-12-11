@@ -340,8 +340,8 @@ class RuntimeConfig:
     # caches rebuilt from this many freshly prefilled suffix tokens.
     speculative_prefix_cache_replay_tokens: int = 0
     prefix_cache_replay_before_hit: bool = False
-    # Source-token cadence for sparse grouped state checkpoints; zero keeps
-    # only replay/shared boundaries. Independent of the Prefill chunk size.
+    # DSpark model-specific rolling-state checkpoint cadence. Qwen StateKV
+    # never consults this field and always publishes complete contiguous pages.
     prefix_cache_retention_interval: int = 8192
     # Whether the kernel requires each scheduler step to contain prefill or
     # decode work, never both.
