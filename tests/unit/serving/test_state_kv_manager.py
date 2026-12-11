@@ -21,6 +21,17 @@ def _resident_cache(*, blocks=2, block_size=2):
     return cache, physical
 
 
+def test_state_hash_chain_reuses_verified_prefix_and_hashes_only_suffix():
+    cache = KvCacheManager(num_blocks=4, block_size=2, enable_prefix_cache=True, enable_state_kv=True)
+    tokens = list(range(8))
+    full = cache.compute_block_hashes(tokens)
+
+    assert cache.extend_block_hashes(tokens, full[:2]) == full
+    assert cache.extend_block_hashes(tokens, full) == full
+    with pytest.raises(ValueError, match="exceeds prompt token length"):
+        cache.extend_block_hashes(tokens[:3], full[:2])
+
+
 def test_state_owner_survives_request_release_and_resume():
     cache, physical = _resident_cache()
     state = cache.open_state("agent-1", state_epoch=4)

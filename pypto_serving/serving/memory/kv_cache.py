@@ -1126,6 +1126,39 @@ class KvCacheManager:
         """Compute chained hashes for all full blocks in the token sequence."""
         return [block_hash for _, block_hash in self._iter_block_hashes(token_ids)]
 
+    def extend_block_hashes(
+        self,
+        token_ids: Sequence[int],
+        prefix_hashes: Sequence[bytes],
+    ) -> list[bytes]:
+        """Extend a verified page-prefix proof across only the new suffix.
+
+        Gateway has already verified the complete prompt-token digest before
+        sending a state-resume plan.  Reusing its chained hashes avoids
+        hashing every historical page again during StateKV admission.  The
+        returned list still contains the complete chain required for state
+        publication; the optimization only changes where the prefix hashes
+        come from.  Callers must use this method only with a proof that was
+        validated against the current token sequence.
+        """
+        prefix = [bytes(value) for value in prefix_hashes]
+        if not prefix:
+            return self.compute_block_hashes([int(token) for token in token_ids])
+        prefix_tokens = len(prefix) * self.block_size
+        tokens = [int(token) for token in token_ids]
+        if prefix_tokens > len(tokens):
+            raise ValueError("prefix hash proof exceeds prompt token length")
+        suffix_hashes = [
+            block_hash
+            for _, block_hash in self._iter_token_block_hashes(
+                tokens[prefix_tokens:],
+                self.block_size,
+                parent_hash=prefix[-1],
+                block_index_offset=len(prefix),
+            )
+        ]
+        return prefix + suffix_hashes
+
     def ensure_one_more_slot(self, alloc: KvAllocation) -> int:
         """Ensure a request has capacity for one more token and return its slot."""
         pool = self._pool(alloc.model_id)

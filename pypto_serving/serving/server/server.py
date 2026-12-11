@@ -1027,6 +1027,13 @@ class ServingServer:
                     plan["_output_token_proof"] = "matched"
         except (TypeError, ValueError, AttributeError):
             return None
+        # The Gateway digest check covers the complete persisted prefix, the
+        # canonical boundary check above covers the prompt, and output pages
+        # are marked reusable only after their exact token proof succeeds.
+        # Keep this request-local marker out of persisted authority; the
+        # engine uses it solely to reuse resolver page hashes during attach.
+        if plan.get("_output_token_proof") in {"not_present", "matched"}:
+            plan["_prompt_token_manifest_verified"] = True
         combined = list(prefix_ids)
         combined.extend(suffix_ids)
         return combined or None

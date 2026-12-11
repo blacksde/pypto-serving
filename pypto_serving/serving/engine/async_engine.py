@@ -705,9 +705,41 @@ class ReplicaEngineCore:
                             )
                         else:
                             state_group_hashes = {}
-                            state_prompt_hashes = self.kv_cache_manager.compute_block_hashes(
-                                list(prompt_token_ids)
-                            )
+                            # The Gateway has already verified the complete
+                            # prompt-token digest for suffix state plans. Its
+                            # durable resolver blocks are therefore a valid
+                            # hash proof for the resident prefix. Reuse them
+                            # for attach and extend the chain across only the
+                            # newly appended suffix below. Malformed or old
+                            # plans use the original full-hash fallback.
+                            state_prompt_hashes = None
+                            if state_plan.get("_prompt_token_manifest_verified") is True:
+                                raw_blocks = state_plan.get("resolver_blocks")
+                                if not isinstance(raw_blocks, list):
+                                    groups = state_plan.get("groups")
+                                    raw_blocks = groups.get("default") if isinstance(groups, dict) else None
+                                proof: list[bytes] = []
+                                if isinstance(raw_blocks, list):
+                                    for index, block in enumerate(raw_blocks):
+                                        if not isinstance(block, dict) or int(block.get("block_index", -1)) != index:
+                                            proof = []
+                                            break
+                                        try:
+                                            token_count = int(block.get("token_count", self.kv_cache_manager.block_size))
+                                            value = bytes.fromhex(str(block.get("prefix_hash", "")))
+                                        except (TypeError, ValueError):
+                                            proof = []
+                                            break
+                                        if token_count != self.kv_cache_manager.block_size or not value:
+                                            proof = []
+                                            break
+                                        proof.append(value)
+                                if proof:
+                                    state_prompt_hashes = proof
+                            if state_prompt_hashes is None:
+                                state_prompt_hashes = self.kv_cache_manager.compute_block_hashes(
+                                    list(prompt_token_ids)
+                                )
                             state_result = self.kv_cache_manager.attach_state_request(
                                 state_id,
                                 request_id,
@@ -781,6 +813,21 @@ class ReplicaEngineCore:
                 # completed pages after the turn.  State resume still
                 # avoids a second physical prefix lookup.
                 request.block_hashes = state_prompt_hashes
+                if (
+                    state_plan is not None
+                    and state_plan.get("_prompt_token_manifest_verified") is True
+                    and state_prompt_hashes
+                ):
+                    try:
+                        request.block_hashes = self.kv_cache_manager.extend_block_hashes(
+                            list(prompt_token_ids), state_prompt_hashes
+                        )
+                    except ValueError:
+                        # A stale/malformed proof must never affect serving
+                        # correctness. Recompute the complete chain locally.
+                        request.block_hashes = self.kv_cache_manager.compute_block_hashes(
+                            list(prompt_token_ids)
+                        )
                 state_result["all_block_hashes"] = list(request.block_hashes)
                 external_result = state_result
             else:
