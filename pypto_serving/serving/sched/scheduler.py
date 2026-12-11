@@ -1255,7 +1255,7 @@ class Scheduler:
         self._release_scheduled_group_blocks(scheduled)
 
     def _prepare_checkpoint(self, scheduled, num_new, output) -> bool:
-        # Lossless state KV never creates rolling sparse checkpoints.  Grouped
+        # Lossless StateKV never creates rolling checkpoint state. Grouped
         # requests use their complete current page table and ordinary prefix
         # cache ownership; this hook remains a compatibility no-op.
         return True
