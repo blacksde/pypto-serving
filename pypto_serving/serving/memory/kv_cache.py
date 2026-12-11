@@ -1141,11 +1141,17 @@ class KvCacheManager:
         come from.  Callers must use this method only with a proof that was
         validated against the current token sequence.
         """
-        prefix = [bytes(value) for value in prefix_hashes]
+        # The caller already owns immutable digest bytes from the validated
+        # manifest; copy only the page-vector container for the returned
+        # complete chain.
+        prefix = list(prefix_hashes)
         if not prefix:
             return self.compute_block_hashes([int(token) for token in token_ids])
         prefix_tokens = len(prefix) * self.block_size
-        tokens = [int(token) for token in token_ids]
+        # Prompt token ids are normalized by the serving server. Avoid making
+        # a second full-length integer list on the hot path; only non-list
+        # sequence callers need materialization for slicing.
+        tokens = token_ids if isinstance(token_ids, list) else list(token_ids)
         if prefix_tokens > len(tokens):
             raise ValueError("prefix hash proof exceeds prompt token length")
         suffix_hashes = [
