@@ -23,10 +23,12 @@ ROOT = Path(__file__).resolve().parents[1]
 QWEN3_KERNEL_DIR = ROOT / "pypto-lib" / "models" / "qwen3" / "14b"
 
 
-def test_qwen_prefill_and_decode_share_long_context_abi():
-    prefill = SimpleNamespace(MAX_SEQ=32768)
-    decode = SimpleNamespace(MAX_SEQ=32768)
-    assert _validate_qwen3_max_seq_abi(prefill, decode, 32768) == 32768
+@pytest.mark.parametrize("max_seq", [16384, 32768])
+def test_qwen_prefill_and_decode_share_long_context_abi(max_seq):
+    """Both the 14K/16K and 32K profiles use the same lossless ABI guard."""
+    prefill = SimpleNamespace(MAX_SEQ=max_seq)
+    decode = SimpleNamespace(MAX_SEQ=max_seq)
+    assert _validate_qwen3_max_seq_abi(prefill, decode, max_seq) == max_seq
 
 
 def test_qwen_long_context_abi_rejects_prefill_decode_mismatch():
