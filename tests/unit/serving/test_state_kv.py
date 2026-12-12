@@ -319,6 +319,23 @@ def test_manifest_carries_append_safe_prompt_tokens_and_server_uses_suffix_only(
     assert server._incremental_prompt_token_ids("different", manifest) is None
 
 
+def test_manifest_keeps_exact_proof_for_zero_token_terminal_output():
+    cache = KvCacheManager(num_blocks=1, block_size=2, enable_prefix_cache=True)
+    cache.configure_identity(model_id="Qwen3-14B")
+
+    legacy = cache.build_manifest([10, 11])
+    assert "output_token_proof" not in legacy
+
+    terminal = cache.build_manifest(
+        [10, 11], output_token_ids=[], output_finish_reason="FINISHED_EOS"
+    )
+    assert terminal["output_token_ids"] == []
+    assert terminal["output_token_count"] == 0
+    assert terminal["output_token_digest"] == hashlib.sha256(b"[]").hexdigest()
+    assert terminal["output_token_proof"] == "exact"
+    assert terminal["output_finish_reason"] == "FINISHED_EOS"
+
+
 def test_output_token_manifest_requires_exact_suffix_proof():
     class _Tokenizer:
         def encode(self, text):

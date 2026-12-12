@@ -207,24 +207,53 @@ class StateKVManager:
             # The scheduler can resume only complete pages.  Keep a partial
             # tail state-owned for future publication, but do not expose it as
             # a computed prefix or start prefill in the middle of a page.
-            usable_block_count = min(len(entry.block_ids), self._default_full_page_count(entry))
-            if usable_block_count <= 0:
-                self._emit_resume_miss(state_id, request_id, "state_no_full_page")
-                return {"accepted": False, "reason": "state_no_full_page", "hit_tokens": 0}
-            usable_block_ids = entry.block_ids[:usable_block_count]
-            blocks: list[KVCacheBlock] = []
             supplied_hashes = tuple(self._hash_text(value) for value in block_hashes or ())
-            if entry.block_hashes:
-                for index, expected in enumerate(entry.block_hashes):
-                    if not expected:
-                        continue
-                    if index >= len(supplied_hashes) or supplied_hashes[index] != expected:
+            if any(entry.block_hashes):
+                # The Gateway resolver may intentionally send only the
+                # longest contiguous prefix that is still resident.  Do not
+                # require hashes for pages that the resolver already
+                # observed as evicted; those pages are handled by the
+                # physical-page scan below and the state is truncated there.
+                # A completely missing proof remains a safe miss when the
+                # state has persisted hashes.
+                if not supplied_hashes:
+                    self._emit_resume_miss(state_id, request_id, "prompt_proof_mismatch")
+                    return {
+                        "accepted": False,
+                        "reason": "prompt_proof_mismatch",
+                        "hit_tokens": 0,
+                    }
+                if len(supplied_hashes) > len(entry.block_hashes):
+                    self._emit_resume_miss(state_id, request_id, "prompt_proof_mismatch")
+                    return {
+                        "accepted": False,
+                        "reason": "prompt_proof_mismatch",
+                        "hit_tokens": 0,
+                    }
+                for index, expected in enumerate(entry.block_hashes[:len(supplied_hashes)]):
+                    if expected and supplied_hashes[index] != expected:
                         self._emit_resume_miss(state_id, request_id, "prompt_proof_mismatch")
                         return {
                             "accepted": False,
                             "reason": "prompt_proof_mismatch",
                             "hit_tokens": 0,
                         }
+            usable_block_count = min(len(entry.block_ids), self._default_full_page_count(entry))
+            if any(entry.block_hashes):
+                # A shorter resolver proof is also an explicit upper bound on
+                # what this request may attach.  This prevents a stale but
+                # physically resident page after the proof boundary from
+                # being reused without a durable hash proof.
+                usable_block_count = min(usable_block_count, len(supplied_hashes))
+                if usable_block_count < len(entry.block_ids):
+                    self._truncate_to_prefix_locked(
+                        entry, usable_block_count, reason="resolver_prefix"
+                    )
+            if usable_block_count <= 0:
+                self._emit_resume_miss(state_id, request_id, "state_no_full_page")
+                return {"accepted": False, "reason": "state_no_full_page", "hit_tokens": 0}
+            usable_block_ids = entry.block_ids[:usable_block_count]
+            blocks: list[KVCacheBlock] = []
             for index, block_id in enumerate(usable_block_ids):
                 block = self._block(block_id)
                 if block is None or block.ref_cnt <= 0:
@@ -375,15 +404,39 @@ class StateKVManager:
         }
         for name, expected_values in entry.block_hashes_by_group.items():
             actual = supplied.get(name, ())
-            if any(expected and (index >= len(actual) or actual[index] != expected)
-                   for index, expected in enumerate(expected_values)):
+            # As with the default cache, a resolver can provide a shorter
+            # valid prefix after grouped page eviction.  Validate the proof
+            # that was supplied and let the contiguous physical scan truncate
+            # the remaining pages.  Missing proof for a persisted group is
+            # still rejected because attaching unproved pages is unsafe.
+            if not any(expected_values):
+                continue
+            if not actual or len(actual) > len(expected_values):
                 self._emit_resume_miss(entry.state_id, request_id, "prompt_proof_mismatch")
                 return {"accepted": False, "reason": "prompt_proof_mismatch", "hit_tokens": 0}
-        physical = self._entry_group_physical_ids(entry)
+            if any(expected and actual[index] != expected
+                   for index, expected in enumerate(expected_values[:len(actual)])):
+                self._emit_resume_miss(entry.state_id, request_id, "prompt_proof_mismatch")
+                return {"accepted": False, "reason": "prompt_proof_mismatch", "hit_tokens": 0}
+        full_page_count = min(len(group_ids) for group_ids in entry.block_ids_by_group.values())
+        page_count = full_page_count
+        if any(any(values) for values in entry.block_hashes_by_group.values()):
+            page_count = min(
+                page_count,
+                *(len(supplied.get(name, ())) for name in entry.block_ids_by_group),
+            )
+            if page_count <= 0:
+                self._emit_resume_miss(entry.state_id, request_id, "state_no_full_page")
+                return {"accepted": False, "reason": "state_no_full_page", "hit_tokens": 0}
+            if page_count < full_page_count:
+                self._truncate_to_prefix_locked(entry, page_count, reason="resolver_prefix")
+        physical = self._group_physical_ids(
+            {name: ids[:page_count] for name, ids in entry.block_ids_by_group.items()},
+            entry.group_partition,
+        )
         if not physical:
             self._emit_resume_miss(entry.state_id, request_id, "group_block_missing")
             return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
-        page_count = min(len(group_ids) for group_ids in entry.block_ids_by_group.values())
         valid_pages = page_count
         for index in range(page_count):
             page_ids = {
@@ -398,16 +451,23 @@ class StateKVManager:
             if valid_pages == 0:
                 self._emit_resume_miss(entry.state_id, request_id, "group_block_missing")
                 return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
-            physical = self._entry_group_physical_ids(entry)
+            physical = self._group_physical_ids(
+                {name: ids[:page_count] for name, ids in entry.block_ids_by_group.items()},
+                entry.group_partition,
+            )
             page_count = valid_pages
         if any(block.ref_cnt <= 0 for block in physical.values()):
             self._emit_resume_miss(entry.state_id, request_id, "group_block_missing")
             return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
         alignment = self.cache.group_prefix_cache_alignment
         hit_tokens = min(page_count * alignment, (entry.logical_length // alignment) * alignment)
+        adopted_group_ids = {
+            name: tuple(ids[:page_count])
+            for name, ids in entry.block_ids_by_group.items()
+        }
         self.cache.adopt_group_request(
             request_id,
-            entry.block_ids_by_group,
+            adopted_group_ids,
             entry.group_partition if group_partition is None else group_partition,
             logical_tokens=hit_tokens,
         )
@@ -426,7 +486,7 @@ class StateKVManager:
             "state_epoch": entry.state_epoch,
             "generation": entry.generation,
             "block_ids_by_group": {
-                name: list(ids) for name, ids in entry.block_ids_by_group.items()
+                name: list(ids) for name, ids in adopted_group_ids.items()
             },
             "group_partition": entry.group_partition,
             "hit_tokens": hit_tokens,

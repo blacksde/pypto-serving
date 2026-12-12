@@ -187,6 +187,41 @@ def test_partial_page_loss_keeps_longest_contiguous_prefix_and_reports_hit():
     cache.detach_state_request("request-partial", result["block_ids"])
 
 
+def test_partial_resolver_proof_is_valid_for_remaining_contiguous_prefix():
+    """A DB resolver may omit hashes after a page was evicted.
+
+    The state still owns the old full hash chain until the attach scan observes
+    the missing page.  Supplying only the surviving prefix must therefore
+    attach that prefix and truncate the state instead of becoming a false
+    proof mismatch.
+    """
+    cache, physical = _resident_cache(blocks=3)
+    hashes = cache.compute_block_hashes(list(range(6)))
+    cache.open_state("agent-partial-proof")
+    cache.publish_state(
+        "agent-partial-proof",
+        [block.block_id for block in physical],
+        logical_length=6,
+        token_ids=list(range(6)),
+        block_hashes=hashes,
+    )
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+
+    cache._release_state_block(physical[1])
+    cache.release(physical[1])
+    result = cache.attach_state_request(
+        "agent-partial-proof",
+        "request-partial-proof",
+        block_hashes=hashes[:1],
+    )
+
+    assert result["accepted"] is True
+    assert result["hit_tokens"] == 2
+    assert result["block_ids"] == [physical[0].block_id]
+    assert cache.state_snapshot("agent-partial-proof")["logical_length"] == 2
+    cache.detach_state_request("request-partial-proof", result["block_ids"])
+
+
 def test_first_page_loss_is_safe_miss_and_drops_all_following_pages():
     cache, physical = _resident_cache(blocks=2)
     hashes = cache.compute_block_hashes(list(range(4)))
@@ -561,6 +596,43 @@ def test_grouped_state_owns_and_evicts_all_cache_families():
     cache.detach_state_request("grouped-request")
     cache.evict_state("grouped", reason="test")
     assert all(block.ref_cnt == 0 for pool in cache._group_pools.values() for block in pool.blocks)
+
+
+def test_grouped_partial_resolver_proof_is_valid_for_surviving_pages():
+    cache = KvCacheManager(enable_prefix_cache=True, enable_state_kv=True)
+    cache.init_groups(
+        (
+            KVCacheGroupSpec("ori", (0,), KVCacheSpec(2, 1), 8, num_blocks=8),
+            KVCacheGroupSpec("mtp", (1,), KVCacheSpec(2, 1), 8, num_blocks=8),
+        ),
+        max_batch_size=1,
+    )
+    tables = cache.ensure_group_blocks("grouped-proof-producer", 6, partition=0)
+    hashes = cache.compute_group_block_hashes(list(range(6)))
+    cache.open_state("grouped-proof")
+    cache.publish_state(
+        "grouped-proof",
+        [],
+        logical_length=6,
+        block_ids_by_group=tables,
+        group_partition=0,
+        block_hashes_by_group=hashes,
+    )
+    cache.release_all_group_requests("grouped-proof-producer")
+    for name in tables:
+        missing = cache._group_pools[name].block_from_local_id(0, tables[name][1])
+        cache._release_state_block(missing)
+        cache.release(missing)
+    result = cache.attach_state_request(
+        "grouped-proof",
+        "grouped-proof-request",
+        group_partition=0,
+        block_hashes_by_group={name: values[:1] for name, values in hashes.items()},
+    )
+    assert result["accepted"] is True
+    assert result["hit_tokens"] == 2
+    assert cache.state_snapshot("grouped-proof")["logical_length"] == 2
+    cache.detach_state_request("grouped-proof-request")
 
 
 def test_grouped_state_adoption_grows_scheduler_table_for_suffix():

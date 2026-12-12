@@ -744,7 +744,7 @@ class KvCacheManager:
         self,
         prompt_token_ids: Sequence[int],
         *,
-        output_token_ids: Sequence[int] = (),
+        output_token_ids: Sequence[int] | None = None,
         output_finish_reason: str | None = None,
         prefix_cache_hit_tokens: int = 0,
         block_hashes: Sequence[bytes] = (),
@@ -801,8 +801,12 @@ class KvCacheManager:
         # Gateway Rust implementation (compact array, SHA-256).
         digest_payload = json.dumps([int(token) for token in prompt_token_ids], separators=(",", ":")).encode()
         result["prompt_token_digest"] = hashlib.sha256(digest_payload).hexdigest()
-        output_ids = [int(token) for token in output_token_ids]
-        if output_ids:
+        # ``None`` means an old/prompt-only caller did not provide an output
+        # proof.  An explicit empty sequence is different: EOS/stop can finish
+        # without sampling a token, and that fact is still an exact proof for
+        # the output boundary.
+        output_ids = [int(token) for token in output_token_ids or ()]
+        if output_token_ids is not None:
             # The output ids are the only lossless proof that a later
             # Responses rendering can reuse pages beyond the original
             # prompt.  Text is deliberately not used as a substitute: chat
