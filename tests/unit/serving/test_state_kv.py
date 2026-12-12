@@ -281,10 +281,22 @@ def test_manifest_carries_append_safe_prompt_tokens_and_server_uses_suffix_only(
     assert manifest["canonical_prompt"] == "prefix"
     assert manifest["prompt_token_ids"] == [10, 11]
 
-    with_output = cache.build_manifest([10, 11], output_token_ids=[12, 13])
+    cache.configure_identity(
+        model_id="Qwen3-14B",
+        model_revision="PyptoQwen14BExecutor",
+        tokenizer_fingerprint="tokenizer-v1",
+        template_fingerprint="template-v1",
+    )
+    with_output = cache.build_manifest(
+        [10, 11], output_token_ids=[12, 13], output_finish_reason="FINISHED_LENGTH"
+    )
     assert with_output["output_token_ids"] == [12, 13]
     assert with_output["output_token_count"] == 2
     assert len(with_output["output_token_digest"]) == 64
+    assert with_output["output_token_proof"] == "exact"
+    assert with_output["output_finish_reason"] == "FINISHED_LENGTH"
+    assert with_output["tokenizer_fingerprint"] == "tokenizer-v1"
+    assert with_output["template_fingerprint"] == "template-v1"
 
     class _Tokenizer:
         def encode(self, text):
@@ -323,6 +335,7 @@ def test_output_token_manifest_requires_exact_suffix_proof():
         "canonical_prompt": "ignored",
         "prompt_token_ids": [1, 2],
         "output_token_ids": output_ids,
+        "output_token_count": len(output_ids),
         "output_token_digest": hashlib.sha256(
             json.dumps(output_ids, separators=(",", ":")).encode()
         ).hexdigest(),
@@ -334,6 +347,53 @@ def test_output_token_manifest_requires_exact_suffix_proof():
     mismatch["output_token_ids"] = [8, 7]
     assert server._incremental_prompt_token_ids("suffix", mismatch) is None
     assert mismatch["_output_token_proof"] == "digest_mismatch"
+
+
+def test_output_token_manifest_requires_count_and_identity_proof():
+    class _Tokenizer:
+        name_or_path = "tokenizer-v1"
+        chat_template = "template-v1"
+
+        def encode(self, text):
+            return [7, 8, 9]
+
+    class _Engine:
+        tokenizer = _Tokenizer()
+
+        def kv_capability(self):
+            return {
+                "tokenizer_fingerprint": "tokenizer-v1",
+                "template_fingerprint": "template-v1",
+            }
+
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+    output_ids = [7, 8]
+    digest = hashlib.sha256(
+        json.dumps(output_ids, separators=(",", ":")).encode()
+    ).hexdigest()
+    base = {
+        "append_safe": True,
+        "context_mode": "suffix_messages",
+        "canonical_prompt": "ignored",
+        "prompt_token_ids": [1, 2],
+        "output_token_ids": output_ids,
+        "output_token_count": len(output_ids),
+        "output_token_digest": digest,
+        "tokenizer_fingerprint": "tokenizer-v1",
+        "template_fingerprint": "template-v1",
+    }
+    assert server._incremental_prompt_token_ids("suffix", base) == [1, 2, 7, 8, 9]
+    assert base["_output_token_proof"] == "matched"
+
+    missing_count = dict(base)
+    missing_count.pop("output_token_count")
+    assert server._incremental_prompt_token_ids("suffix", missing_count) is None
+    assert missing_count["_output_token_proof"] == "missing_output_count"
+
+    wrong_identity = dict(base)
+    wrong_identity["tokenizer_fingerprint"] = "tokenizer-v2"
+    assert server._incremental_prompt_token_ids("suffix", wrong_identity) is None
+    assert wrong_identity["_output_token_proof"] == "identity_mismatch"
 
 
 def test_server_decodes_compressed_prompt_manifest():

@@ -130,6 +130,20 @@ def test_state_resume_checks_prompt_block_proof_before_pinning():
         "hit_tokens": 0,
     }
     assert physical[0].ref_cnt == 2  # request allocation + state owner only
+    events = cache.event_batch()["events"]
+    assert events[-1]["type"] == "state_resume_miss"
+    assert events[-1]["reason"] == "prompt_proof_mismatch"
+
+
+def test_state_resume_fallback_reason_is_emitted_for_missing_state():
+    cache = KvCacheManager(num_blocks=1, block_size=2, enable_state_kv=True)
+    result = cache.attach_state_request("missing", "request-missing")
+    assert result == {"accepted": False, "reason": "state_missing", "hit_tokens": 0}
+    event = cache.event_batch()["events"][-1]
+    assert event["type"] == "state_resume_miss"
+    assert event["state_id"] == "missing"
+    assert event["request_id"] == "request-missing"
+    assert event["reason"] == "state_missing"
 
 
 def test_state_resume_exposes_only_complete_pages():
@@ -418,7 +432,7 @@ def test_scheduler_publishes_state_before_releasing_request_pages():
     assert physical[0].ref_cnt == 1
 
 
-def test_length_finish_publishes_prompt_pages_only():
+def test_length_finish_publishes_output_pages_with_exact_manifest_proof():
     cache, physical = _resident_cache(blocks=2, block_size=2)
     request = Request(
         request_id="request-length-boundary",
@@ -433,13 +447,12 @@ def test_length_finish_publishes_prompt_pages_only():
     scheduler.finish_request(request.request_id, RequestStatus.FINISHED_LENGTH)
 
     state = cache.state_snapshot("agent-length-boundary")
-    assert state["logical_length"] == 2
-    assert state["block_ids"] == [physical[0].block_id]
+    assert state["logical_length"] == 4
+    assert state["block_ids"] == [physical[0].block_id, physical[1].block_id]
     assert state["block_hashes"] == [
-        cache.compute_block_hashes(request.prompt_token_ids)[0].hex()
+        block_hash.hex() for block_hash in cache.compute_block_hashes(request.all_token_ids)
     ]
-    assert physical[0].state_ref_cnt == 1
-    assert physical[1].state_ref_cnt == 0
+    assert all(block.state_ref_cnt == 1 for block in physical)
 
 
 def test_eos_finish_can_publish_exact_output_pages():

@@ -485,6 +485,9 @@ class KvCacheManager:
     def attach_state_request(self, state_id: str, request_id: str, **kwargs) -> dict:
         return self.state_kv_manager.attach_request(state_id, request_id, **kwargs)
 
+    def record_state_resume_miss(self, state_id: str, request_id: str, reason: str) -> None:
+        self.state_kv_manager.record_resume_miss(state_id, request_id, reason)
+
     def detach_state_request(self, request_id: str, block_ids: Iterable[int] = ()) -> None:
         self.state_kv_manager.detach_request(request_id, block_ids)
 
@@ -742,6 +745,7 @@ class KvCacheManager:
         prompt_token_ids: Sequence[int],
         *,
         output_token_ids: Sequence[int] = (),
+        output_finish_reason: str | None = None,
         prefix_cache_hit_tokens: int = 0,
         block_hashes: Sequence[bytes] = (),
         plan_result: dict | None = None,
@@ -783,6 +787,15 @@ class KvCacheManager:
             "prefix_cache_hit_tokens": effective_hit_tokens,
             "blocks": blocks,
         }
+        # Keep the identity that generated the token sequence beside the
+        # address-free page manifest.  ``cache_namespace`` already fences the
+        # physical cache, but these explicit fields let Gateway reject a
+        # stale chat-template/tokenizer manifest before spending time on
+        # suffix tokenization.
+        result.update({
+            key: value for key, value in self._identity.items()
+            if value != ""
+        })
         # Compact digest lets Gateway send a plan without re-transmitting the
         # full prefix token list.  The JSON representation is shared with the
         # Gateway Rust implementation (compact array, SHA-256).
@@ -800,6 +813,9 @@ class KvCacheManager:
             result["output_token_digest"] = hashlib.sha256(
                 json.dumps(output_ids, separators=(",", ":")).encode()
             ).hexdigest()
+            result["output_token_proof"] = "exact"
+            if output_finish_reason is not None:
+                result["output_finish_reason"] = str(output_finish_reason)
         if canonical_prompt is not None:
             # The prompt is the exact, server-rendered chat-template string.
             # It lets the next continuation tokenize only the appended suffix;

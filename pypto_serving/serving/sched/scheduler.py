@@ -1426,26 +1426,16 @@ class Scheduler:
         ):
             try:
                 state_epoch = request.state_epoch if request.state_epoch is not None else 0
-                # State ownership is lossless.  For the ordinary Qwen cache,
-                # retain every complete page whose exact token sequence is
-                # known locally (prompt + sampled output).  The next Gateway
-                # plan carries output token ids and PyPTO only attaches these
-                # pages after proving that the suffix tokenization starts
-                # with the same ids.  If the proof is absent or fails,
-                # attach_state_request returns a safe miss and the caller
-                # rebuilds the suffix from durable history.
-                # A max_new_tokens boundary is a valid response, but it is
-                # not a semantic turn boundary: the model may have been
-                # stopped immediately before an EOS/stop marker.  Keep the
-                # durable state lossless by publishing prompt pages only for
-                # FINISHED_LENGTH.  EOS/stop completions retain the exact
-                # prompt+output page chain and can be resumed through the
-                # output-token proof.
-                full_token_ids = (
-                    list(request.prompt_token_ids)
-                    if request.status is RequestStatus.FINISHED_LENGTH
-                    else request.all_token_ids
-                )
+                # State ownership is lossless.  Retain every complete page
+                # whose exact token sequence is known locally (prompt plus
+                # sampled output), including a FINISHED_LENGTH response.  A
+                # length boundary is still a valid canonical output: the
+                # manifest carries the complete output ids, digest, finish
+                # reason and tokenizer/template identity.  Gateway only puts
+                # those pages in a later request's attach plan after proving
+                # that the newly rendered suffix starts with the exact ids;
+                # a missing or failed proof is a safe prompt-page fallback.
+                full_token_ids = request.all_token_ids
                 full_hashes = self.kv_cache_manager.compute_block_hashes(full_token_ids)
                 # The response-side manifest is built from request.block_hashes
                 # after the scheduler emits the terminal output.  The normal

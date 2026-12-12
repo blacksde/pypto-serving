@@ -132,6 +132,11 @@ class StateKVManager:
         with self._lock:
             return self._states.get(state_id)
 
+    def record_resume_miss(self, state_id: str, request_id: str, reason: str) -> None:
+        """Publish a structured attach fallback for diagnostics and gates."""
+        with self._lock:
+            self._emit_resume_miss(state_id, request_id, reason)
+
     def open_state(
         self,
         state_id: str,
@@ -179,11 +184,14 @@ class StateKVManager:
         with self._lock:
             entry = self._states.get(state_id)
             if entry is None:
+                self._emit_resume_miss(state_id, request_id, "state_missing")
                 return {"accepted": False, "reason": "state_missing", "hit_tokens": 0}
             self._validate_identity(entry, state_epoch=state_epoch, generation=generation)
             if entry.status in {"evicted", "released", "partial"}:
+                self._emit_resume_miss(state_id, request_id, entry.status)
                 return {"accepted": False, "reason": entry.status, "hit_tokens": 0}
             if not entry.block_ids and not entry.block_ids_by_group:
+                self._emit_resume_miss(state_id, request_id, "state_empty")
                 return {"accepted": False, "reason": "state_empty", "hit_tokens": 0}
             if request_id in self._request_states:
                 raise StateKVError("request_already_attached")
@@ -201,6 +209,7 @@ class StateKVManager:
             # a computed prefix or start prefill in the middle of a page.
             usable_block_count = min(len(entry.block_ids), self._default_full_page_count(entry))
             if usable_block_count <= 0:
+                self._emit_resume_miss(state_id, request_id, "state_no_full_page")
                 return {"accepted": False, "reason": "state_no_full_page", "hit_tokens": 0}
             usable_block_ids = entry.block_ids[:usable_block_count]
             blocks: list[KVCacheBlock] = []
@@ -210,6 +219,7 @@ class StateKVManager:
                     if not expected:
                         continue
                     if index >= len(supplied_hashes) or supplied_hashes[index] != expected:
+                        self._emit_resume_miss(state_id, request_id, "prompt_proof_mismatch")
                         return {
                             "accepted": False,
                             "reason": "prompt_proof_mismatch",
@@ -222,6 +232,7 @@ class StateKVManager:
                         self.cache.release(pinned)
                     self._truncate_to_prefix_locked(entry, index, reason="block_missing")
                     if index == 0:
+                        self._emit_resume_miss(state_id, request_id, "block_missing")
                         return {"accepted": False, "reason": "block_missing", "hit_tokens": 0}
                     # The valid prefix remains state-owned and is attachable
                     # for this request; the caller pre-fills the suffix.
@@ -230,6 +241,7 @@ class StateKVManager:
                     for prefix_id in usable_block_ids:
                         prefix_block = self._block(prefix_id)
                         if prefix_block is None or prefix_block.ref_cnt <= 0:
+                            self._emit_resume_miss(state_id, request_id, "block_missing")
                             return {"accepted": False, "reason": "block_missing", "hit_tokens": 0}
                         self.cache._acquire_block_ref(prefix_block)
                         blocks.append(prefix_block)
@@ -355,6 +367,7 @@ class StateKVManager:
         group_partition: int | None,
     ) -> dict:
         if group_partition is not None and entry.group_partition != group_partition:
+            self._emit_resume_miss(entry.state_id, request_id, "group_partition_mismatch")
             return {"accepted": False, "reason": "group_partition_mismatch", "hit_tokens": 0}
         supplied = {
             name: tuple(self._hash_text(value) for value in values)
@@ -364,9 +377,11 @@ class StateKVManager:
             actual = supplied.get(name, ())
             if any(expected and (index >= len(actual) or actual[index] != expected)
                    for index, expected in enumerate(expected_values)):
+                self._emit_resume_miss(entry.state_id, request_id, "prompt_proof_mismatch")
                 return {"accepted": False, "reason": "prompt_proof_mismatch", "hit_tokens": 0}
         physical = self._entry_group_physical_ids(entry)
         if not physical:
+            self._emit_resume_miss(entry.state_id, request_id, "group_block_missing")
             return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
         page_count = min(len(group_ids) for group_ids in entry.block_ids_by_group.values())
         valid_pages = page_count
@@ -381,10 +396,12 @@ class StateKVManager:
         if valid_pages < page_count:
             self._truncate_to_prefix_locked(entry, valid_pages, reason="group_block_missing")
             if valid_pages == 0:
+                self._emit_resume_miss(entry.state_id, request_id, "group_block_missing")
                 return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
             physical = self._entry_group_physical_ids(entry)
             page_count = valid_pages
         if any(block.ref_cnt <= 0 for block in physical.values()):
+            self._emit_resume_miss(entry.state_id, request_id, "group_block_missing")
             return {"accepted": False, "reason": "group_block_missing", "hit_tokens": 0}
         alignment = self.cache.group_prefix_cache_alignment
         hit_tokens = min(page_count * alignment, (entry.logical_length // alignment) * alignment)
@@ -778,5 +795,17 @@ class StateKVManager:
                 "generation": entry.generation,
                 "status": entry.status,
                 **extra,
+            },
+        )
+
+    def _emit_resume_miss(self, state_id: str, request_id: str, reason: str) -> None:
+        """Record a safe state attach fallback without exposing page addresses."""
+        self.cache._emit_event(
+            "state_resume_miss",
+            metadata={
+                "state_id": state_id,
+                "request_id": request_id,
+                "reason": str(reason),
+                "hit_tokens": 0,
             },
         )

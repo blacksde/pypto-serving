@@ -759,6 +759,11 @@ class ReplicaEngineCore:
                             name: list(values) for name, values in state_group_hashes.items()
                         }
                     except (TypeError, ValueError, RuntimeError) as error:
+                        self.kv_cache_manager.record_state_resume_miss(
+                            state_id,
+                            request_id,
+                            str(error),
+                        )
                         logger.info(
                             "state_kv resume unavailable request_id=%s state_id=%s reason=%s",
                             request_id,
@@ -832,6 +837,11 @@ class ReplicaEngineCore:
                 external_result = state_result
             else:
                 if state_result and state_result.get("accepted"):
+                    self.kv_cache_manager.record_state_resume_miss(
+                        str(state_result.get("state_id", state_plan.get("state_id", ""))),
+                        request_id,
+                        "hit_exceeds_prompt",
+                    )
                     self.kv_cache_manager.detach_state_request(
                         request_id, state_result.get("block_ids", ())
                     )
@@ -2314,6 +2324,7 @@ class AsyncLLMEngine:
         return self.kv_cache_manager.build_manifest(
             output.prompt_token_ids,
             output_token_ids=output.token_ids,
+            output_finish_reason=output.finish_reason,
             prefix_cache_hit_tokens=output.prefix_cache_hit_tokens,
             block_hashes=output.prefix_block_hashes,
             plan_result=plan_result,

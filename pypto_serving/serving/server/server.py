@@ -877,6 +877,23 @@ class ServingServer:
         # from ordinary prompt-only manifests without changing the fallback
         # semantics.
         plan["_output_token_proof"] = "not_present"
+        # The page hashes are address-free, but the token sequence is only
+        # reusable under the tokenizer and chat template that produced it.
+        # PyPTO exposes both identity dimensions in its capability response;
+        # reject a mismatched manifest before decoding or tokenizing its
+        # suffix.  Older manifests omit these fields and retain the existing
+        # prompt-only compatibility path.
+        capability_fn = getattr(self.engine, "kv_capability", None)
+        capability = capability_fn() if callable(capability_fn) else None
+        if isinstance(capability, dict):
+            for identity_key in ("tokenizer_fingerprint", "template_fingerprint"):
+                expected = plan.get(identity_key)
+                if expected not in (None, "") and capability.get(identity_key) != expected:
+                    plan["_output_token_proof"] = "identity_mismatch"
+                    return None
+        elif any(plan.get(key) not in (None, "") for key in ("tokenizer_fingerprint", "template_fingerprint")):
+            plan["_output_token_proof"] = "identity_unavailable"
+            return None
         # Physical plan validation and block pinning happen once at engine
         # admission.  Re-validating every block here would duplicate the
         # prefix lookup on the hot path.  The canonical string/token boundary
@@ -964,18 +981,36 @@ class ServingServer:
             plan["output_token_ids"] = output_ids
         if output_ids is not None:
             plan["_output_token_proof"] = "pending"
+            if plan.get("output_token_proof") not in (None, "exact"):
+                plan["_output_token_proof"] = "invalid_proof_marker"
+                return None
             if not isinstance(output_ids, list) or len(output_ids) > 131_072:
+                plan["_output_token_proof"] = "invalid_output_ids"
                 return None
             try:
                 output_ids = [int(token) for token in output_ids]
             except (TypeError, ValueError):
+                plan["_output_token_proof"] = "invalid_output_ids"
+                return None
+            output_count = plan.get("output_token_count")
+            if output_count is None:
+                plan["_output_token_proof"] = "missing_output_count"
+                return None
+            try:
+                if int(output_count) != len(output_ids):
+                    plan["_output_token_proof"] = "output_count_mismatch"
+                    return None
+            except (TypeError, ValueError):
+                plan["_output_token_proof"] = "invalid_output_count"
                 return None
             output_digest = plan.get("output_token_digest")
-            if isinstance(output_digest, str) and len(output_digest) == 64:
-                payload = json.dumps(output_ids, separators=(",", ":")).encode()
-                if hashlib.sha256(payload).hexdigest() != output_digest:
-                    plan["_output_token_proof"] = "digest_mismatch"
-                    return None
+            if not isinstance(output_digest, str) or len(output_digest) != 64:
+                plan["_output_token_proof"] = "missing_output_digest"
+                return None
+            payload = json.dumps(output_ids, separators=(",", ":")).encode()
+            if hashlib.sha256(payload).hexdigest() != output_digest:
+                plan["_output_token_proof"] = "digest_mismatch"
+                return None
             plan["output_token_ids"] = output_ids
             plan["_output_manifest_decode_cache_hit"] = output_manifest_cache_hit
         if len(canonical) > 2_000_000 or len(previous_ids) > 131_072:
