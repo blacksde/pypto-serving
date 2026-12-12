@@ -66,6 +66,26 @@ class _RejectingEngine(_FakeEngine):
         yield  # pragma: no cover
 
 
+class _ManifestEngine(_FakeEngine):
+    """Expose the same terminal StateKV proof used by the real engine."""
+
+    def build_kv_manifest(self, output, plan_result=None, *, canonical_prompt=None):
+        import hashlib
+        import json
+
+        output_ids = [int(token) for token in output.token_ids]
+        return {
+            "prompt_token_ids": list(output.prompt_token_ids),
+            "output_token_ids": output_ids,
+            "output_token_count": len(output_ids),
+            "output_token_digest": hashlib.sha256(
+                json.dumps(output_ids, separators=(",", ":")).encode()
+            ).hexdigest(),
+            "output_token_proof": "exact",
+            "output_finish_reason": output.finish_reason,
+        }
+
+
 def _make_server(outputs: list[TokenOutput]) -> ServingServer:
     return ServingServer(async_engine=_FakeEngine(outputs), model_id="test-model", generate_config=GenerateConfig())
 
@@ -168,6 +188,41 @@ def test_stream_completion_terminal_usage_chunk():
     delta_chunks = [c for c in parsed if c["choices"]]
     for c in delta_chunks:
         assert c.get("usage") is None, f"Intermediate chunk has usage: {c}"
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "token_ids"),
+    [("FINISHED_EOS", ()), ("FINISHED_STOP", (41, 42))],
+)
+def test_stream_terminal_chunk_carries_exact_state_output_proof(finish_reason, token_ids):
+    engine = _ManifestEngine([
+        TokenOutput(
+            text="done",
+            token_ids=token_ids,
+            finished=True,
+            finish_reason=finish_reason,
+            prompt_tokens=3,
+            completion_tokens=len(token_ids),
+            prompt_token_ids=(10, 11, 12),
+        )
+    ])
+    server = ServingServer(engine, "test-model", GenerateConfig())
+
+    async def collect():
+        return [
+            chunk async for chunk in server._stream_chat_completion(
+                "proof-stream", "prompt", GenerateConfig(stream=True), "test-model"
+            )
+        ]
+
+    parsed = _parse_sse(b"".join(chunk.encode() for chunk in asyncio.run(collect())))
+    terminal = [chunk for chunk in parsed if not chunk["choices"]]
+    assert len(terminal) == 1
+    manifest = terminal[0]["boom_kv"]
+    assert manifest["output_token_proof"] == "exact"
+    assert manifest["output_token_ids"] == list(token_ids)
+    assert manifest["output_token_count"] == len(token_ids)
+    assert manifest["output_finish_reason"] == finish_reason
 
 
 @pytest.mark.parametrize("stream", [False, True])
