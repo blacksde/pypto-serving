@@ -1058,13 +1058,30 @@ class ServingServer:
                 # silently downgrade zero-token terminal turns to the legacy
                 # path.
                 if output_ids is not None:
-                    # Reusing output pages is enabled only when the exact
-                    # sampled ids occur at the suffix boundary after the
-                    # generation-marker overlap has been removed.  Any
-                    # template variation falls back to prompt-page reuse.
+                    # The suffix message view starts with the assistant
+                    # generation marker.  That marker is normally removed by
+                    # the overlap trim above, but a template may emit a
+                    # marker variant that is not byte/token identical to the
+                    # persisted prompt tail.  Accept the exact output proof
+                    # only when it occurs at the beginning or immediately
+                    # after a short marker prefix.  This keeps the proof
+                    # token-level and bounded while allowing Qwen3's
+                    # ``<|im_start|>assistant`` wrapper to survive assembly.
+                    proof_offset = 0
                     if suffix_ids[: len(output_ids)] != output_ids:
-                        plan["_output_token_proof"] = "suffix_token_mismatch"
-                        return None
+                        max_marker_tokens = min(16, len(suffix_ids))
+                        proof_offset = next(
+                            (
+                                offset
+                                for offset in range(1, max_marker_tokens + 1)
+                                if suffix_ids[offset : offset + len(output_ids)] == output_ids
+                            ),
+                            -1,
+                        )
+                        if proof_offset < 0:
+                            plan["_output_token_proof"] = "suffix_token_mismatch"
+                            return None
+                    plan["_output_token_proof_offset"] = proof_offset
                     plan["_output_token_proof"] = "matched"
         except (TypeError, ValueError, AttributeError):
             return None
