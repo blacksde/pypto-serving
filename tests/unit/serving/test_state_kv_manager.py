@@ -64,6 +64,34 @@ def test_state_owner_survives_request_release_and_resume():
     assert all(block.ref_cnt == 0 and block.state_ref_cnt == 0 for block in physical)
 
 
+def test_concurrent_resumes_survive_state_eviction_and_release_request_refs():
+    cache, physical = _resident_cache(blocks=1)
+    cache.open_state("agent-concurrent")
+    cache.publish_state(
+        "agent-concurrent",
+        [physical[0].block_id],
+        logical_length=2,
+        token_ids=[0, 1],
+    )
+    cache.release_blocks_by_ids([physical[0].block_id])
+
+    first = cache.attach_state_request("agent-concurrent", "request-a")
+    second = cache.attach_state_request("agent-concurrent", "request-b")
+    assert first["accepted"] is True
+    assert second["accepted"] is True
+    assert physical[0].ref_cnt == 3  # state owner + two active continuations
+
+    evicted = cache.evict_state("agent-concurrent", reason="clear")
+    assert evicted["status"] == "evicted"
+    assert physical[0].state_ref_cnt == 0
+    assert physical[0].ref_cnt == 2
+
+    cache.detach_state_request("request-a", first["block_ids"])
+    cache.detach_state_request("request-b", second["block_ids"])
+    assert physical[0].ref_cnt == 0
+    assert not cache.state_kv_manager.get("agent-concurrent").request_ids
+
+
 def test_state_generation_and_epoch_are_fenced():
     cache, physical = _resident_cache(blocks=1)
     cache.open_state("agent-2", state_epoch=7)
