@@ -298,6 +298,47 @@ def test_runtime_epoch_fence_releases_stale_state_owner_refs():
     assert physical[0].ref_cnt == 0
 
 
+def test_restart_epoch_reconciles_persisted_state_as_safe_partial_miss():
+    old_cache, old_physical = _resident_cache(blocks=1)
+    old_cache.open_state("agent-restart", state_epoch=3)
+    old_cache.publish_state(
+        "agent-restart",
+        [old_physical[0].block_id],
+        logical_length=2,
+        token_ids=[0, 1],
+        state_epoch=3,
+    )
+    old_cache.release_blocks_by_ids([old_physical[0].block_id])
+    persisted = old_cache.state_snapshot()
+
+    new_cache = KvCacheManager(
+        num_blocks=1,
+        block_size=2,
+        enable_prefix_cache=True,
+        enable_state_kv=True,
+    )
+    new_physical = new_cache.allocate_blocks(1)
+    assert new_physical is not None
+    new_cache.open_state("agent-restart", state_epoch=3)
+    new_cache.publish_state(
+        "agent-restart",
+        [new_physical[0].block_id],
+        logical_length=2,
+        token_ids=[0, 1],
+        state_epoch=3,
+    )
+    new_cache.release_blocks_by_ids([new_physical[0].block_id])
+    result = new_cache.reconcile_states(persisted)
+
+    assert result["changed_state_ids"] == ["agent-restart"]
+    snapshot = new_cache.state_snapshot("agent-restart")
+    assert snapshot["status"] == "partial"
+    assert snapshot["block_ids"] == []
+    assert snapshot["logical_length"] == 0
+    assert snapshot["owner_ref_count"] == 0
+    assert new_physical[0].ref_cnt == 0
+
+
 def test_state_reconcile_accepts_local_snapshot_mapping_without_false_partial():
     cache, physical = _resident_cache(blocks=1)
     cache.open_state("agent-reconcile")

@@ -703,9 +703,18 @@ class StateKVManager:
                         if reason is None and remote_generation is not None and remote_generation < entry.generation:
                             reason = "stale_generation"
                 if reason is not None:
-                    entry.status = "partial"
+                    # A fenced or missing remote entry is a safe miss.  Drop
+                    # the local owner refs as part of the transition so an
+                    # old runtime cannot keep physical pages pinned after a
+                    # restart/reconcile.  A stale-generation event is the
+                    # exception: it must not destroy a newer local page
+                    # table, so retain the mapping and only report it.
+                    if reason != "stale_generation":
+                        self._truncate_to_prefix_locked(entry, 0, reason=reason)
+                    else:
+                        entry.status = "partial"
+                        self._emit("state_partial", entry, reason=reason)
                     changed.append(state_id)
-                    self._emit("state_partial", entry, reason=reason)
         return {"changed_state_ids": changed, "count": len(changed)}
 
     def _validate_identity(
