@@ -6,6 +6,21 @@ set -euo pipefail
 unset PYTHONPATH
 export PYTHONNOUSERSITE=1
 
+# The serving launcher invokes the environment's Python by absolute path, so
+# merely inheriting an interactive shell does not guarantee that PTOAS is on
+# PATH.  Without the matching assembler, JIT leaves only host `.pto` files and
+# the L3 worker later reports that no chip-level tasks exist.  Keep Python,
+# PTOAS and the runtime in one pinned environment for both fresh builds and
+# artifact audits.
+export PYPTO_QWEN3_ENV_ROOT="${PYPTO_QWEN3_ENV_ROOT:-/data/disk/yzc/miniconda3/envs/pypto-qwen3}"
+export PYPTO_QWEN3_PYTHON="${PYPTO_QWEN3_PYTHON:-$PYPTO_QWEN3_ENV_ROOT/bin/python}"
+export PATH="$PYPTO_QWEN3_ENV_ROOT/bin:$PATH"
+export PTOAS_ROOT="${PTOAS_ROOT:-$PYPTO_QWEN3_ENV_ROOT}"
+if [[ ! -x "$PYPTO_QWEN3_PYTHON" ]]; then
+  echo "PyPTO Python not executable: $PYPTO_QWEN3_PYTHON" >&2
+  return 1 2>/dev/null || exit 1
+fi
+
 export PYPTO_QWEN3_MODEL_DIR="${PYPTO_QWEN3_MODEL_DIR:-/data/disk/modelnei/Qwen3-14B}"
 export PYPTO_QWEN3_DEVICE="${PYPTO_QWEN3_DEVICE:-3}"
 export PYPTO_QWEN3_PORT="${PYPTO_QWEN3_PORT:-8898}"
