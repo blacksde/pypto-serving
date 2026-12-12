@@ -16,6 +16,7 @@ export PYPTO_QWEN3_ENV_ROOT="${PYPTO_QWEN3_ENV_ROOT:-/data/disk/yzc/miniconda3/e
 export PYPTO_QWEN3_PYTHON="${PYPTO_QWEN3_PYTHON:-$PYPTO_QWEN3_ENV_ROOT/bin/python}"
 export PATH="$PYPTO_QWEN3_ENV_ROOT/bin:$PATH"
 export PTOAS_ROOT="${PTOAS_ROOT:-$PYPTO_QWEN3_ENV_ROOT}"
+export LD_LIBRARY_PATH="$PYPTO_QWEN3_ENV_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 if [[ ! -x "$PYPTO_QWEN3_PYTHON" ]]; then
   echo "PyPTO Python not executable: $PYPTO_QWEN3_PYTHON" >&2
   return 1 2>/dev/null || exit 1
