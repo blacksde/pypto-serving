@@ -1424,6 +1424,7 @@ class Scheduler:
             and request.status is not RequestStatus.FINISHED_ABORTED
             and (all_block_ids or has_group_pages)
         ):
+            state_publish_started = time.perf_counter()
             try:
                 state_epoch = request.state_epoch if request.state_epoch is not None else 0
                 # State ownership is lossless.  Retain every complete page
@@ -1518,6 +1519,18 @@ class Scheduler:
                     request.state_id,
                     error,
                 )
+            self.kv_cache_manager.record_timing(
+                "state_publish",
+                (time.perf_counter() - state_publish_started) * 1000.0,
+                request_id=request.request_id,
+                state_id=request.state_id,
+                accepted=state_published,
+                prompt_tokens=len(request.prompt_token_ids),
+                retained_tokens=(
+                    int(request.num_prompt_tokens + len(request.output_token_ids))
+                    if state_published else 0
+                ),
+            )
         # The current Gateway maps each response id to a target state
         # generation. Once that target owns the pages, release the attached
         # source generation to avoid pinning every prior response forever.
@@ -1543,6 +1556,7 @@ class Scheduler:
                 )
         request.state_source_id = None
         cached_ids_to_release = list(request.cached_block_ids)
+        state_detach_started = time.perf_counter() if request.state_kv_attached else None
         if request.state_kv_attached:
             self.kv_cache_manager.detach_state_request(
                 request.request_id,
@@ -1556,6 +1570,15 @@ class Scheduler:
                 # the initial state hit. Do not release it a second time here.
                 request.allocated_group_block_ids = {}
                 request.state_group_kv_attached = False
+        if state_detach_started is not None:
+            self.kv_cache_manager.record_timing(
+                "state_release",
+                (time.perf_counter() - state_detach_started) * 1000.0,
+                request_id=request.request_id,
+                state_id=request.state_id,
+                accepted=True,
+                prompt_tokens=len(request.prompt_token_ids),
+            )
         self.kv_cache_manager.release_blocks_by_ids(
             cached_ids_to_release,
             request.allocated_block_ids,

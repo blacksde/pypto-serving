@@ -592,6 +592,45 @@ def test_cache_lifecycle_events_report_eviction_clear_and_snapshot_gap():
     assert cache.event_batch(since=events["next_event_id"])["events"][0]["type"] == "clear"
 
 
+def test_state_kv_timing_protocol_is_bounded_and_address_free():
+    cache = KvCacheManager(num_blocks=1, block_size=2, enable_state_kv=True)
+    cache.record_timing(
+        "state_admission",
+        1.25,
+        request_id="request-a",
+        state_id="state-a",
+        accepted=True,
+        hit_tokens=128,
+        local_block=object(),  # non-JSON diagnostic metadata is dropped
+    )
+    batch = cache.timing_batch()
+    assert batch["protocol"] == "boom-kv-timings/1"
+    assert batch["timings"] == [{
+        "timing_id": "1",
+        "phase": "state_admission",
+        "duration_ms": 1.25,
+        "request_id": "request-a",
+        "state_id": "state-a",
+        "accepted": True,
+        "hit_tokens": 128,
+    }]
+    assert "local_block" not in batch["timings"][0]
+
+
+def test_server_exposes_state_kv_timing_endpoint_handler():
+    class _Engine:
+        def kv_timings(self, *, since, limit):
+            assert (since, limit) == (4, 7)
+            return {"protocol": "boom-kv-timings/1", "timings": []}
+
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+    response = asyncio.run(server._kv_timings(since=4, limit=7))
+    assert json.loads(response.body) == {
+        "protocol": "boom-kv-timings/1",
+        "timings": [],
+    }
+
+
 def test_server_exposes_state_reconcile_endpoint_handler():
     class _Engine:
         def state_reconcile(self, snapshot):

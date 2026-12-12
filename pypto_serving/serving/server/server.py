@@ -262,6 +262,7 @@ class ServingServer:
         self.app.add_api_route("/v1/chat/completions", self._chat_completions, methods=["POST"], response_model=None)
         self.app.add_api_route("/internal/kv/capability", self._kv_capability, methods=["GET"])
         self.app.add_api_route("/internal/kv/events", self._kv_events, methods=["GET"])
+        self.app.add_api_route("/internal/kv/timings", self._kv_timings, methods=["GET"])
         self.app.add_api_route("/internal/kv/snapshot", self._kv_snapshot, methods=["GET"])
         self.app.add_api_route("/internal/kv/clear", self._kv_clear, methods=["POST"])
         self.app.add_api_route("/internal/states/open", self._state_open, methods=["POST"])
@@ -308,6 +309,16 @@ class ServingServer:
         if events is None:
             return JSONResponse({"protocol": "boom-kv-events/1", "enabled": False})
         return JSONResponse(events(since=since, limit=limit))
+
+    async def _kv_timings(
+        self,
+        since: int = Query(default=0, ge=0),
+        limit: int = Query(default=512, ge=1, le=2048),
+    ) -> JSONResponse:
+        timings = getattr(self.engine, "kv_timings", None)
+        if timings is None:
+            return JSONResponse({"protocol": "boom-kv-timings/1", "enabled": False})
+        return JSONResponse(timings(since=since, limit=limit))
 
     async def _kv_snapshot(self) -> JSONResponse:
         snapshot = getattr(self.engine, "kv_snapshot", None)

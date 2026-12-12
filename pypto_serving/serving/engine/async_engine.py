@@ -667,10 +667,17 @@ class ReplicaEngineCore:
 
             state_plan = boom_kv_plan if isinstance(boom_kv_plan, dict) else None
             state_result = None
+            state_admission_started = (
+                time.perf_counter()
+                if self.kv_cache_manager.enable_state_kv and state_plan is not None
+                else None
+            )
+            state_admission_state_id = None
             if self.kv_cache_manager.enable_state_kv and state_plan is not None:
                 raw_state_id = state_plan.get("state_id")
                 if isinstance(raw_state_id, str) and raw_state_id:
                     state_id = raw_state_id
+                    state_admission_state_id = state_id
                     target_state_id = state_plan.get("target_state_id", state_id)
                     if not isinstance(target_state_id, str) or not target_state_id:
                         target_state_id = state_id
@@ -786,6 +793,24 @@ class ReplicaEngineCore:
                         request.group_block_hashes = {
                             name: list(values) for name, values in state_group_hashes.items()
                         }
+            if state_admission_started is not None:
+                admission_ms = (time.perf_counter() - state_admission_started) * 1000.0
+                accepted = bool(state_result and state_result.get("accepted"))
+                hit_tokens = int((state_result or {}).get("hit_tokens", 0) or 0)
+                if isinstance(state_result, dict):
+                    state_result["state_admission_ms"] = admission_ms
+                self.kv_cache_manager.record_timing(
+                    "state_admission",
+                    admission_ms,
+                    request_id=request_id,
+                    state_id=state_admission_state_id,
+                    accepted=accepted,
+                    hit_tokens=hit_tokens,
+                    prompt_tokens=len(prompt_token_ids),
+                    proof_reused=bool(
+                        state_plan and state_plan.get("_prompt_token_manifest_verified") is True
+                    ),
+                )
 
             # Resolve the Gateway plan before scheduler admission.  The cache
             # manager pins the exact local blocks and returns a partial hit on
@@ -867,13 +892,24 @@ class ReplicaEngineCore:
                         external_result = self.kv_cache_manager.acquire_external_prefix(
                             external_plan, prompt_token_ids, request_id,
                         )
+                    external_ms = (time.perf_counter() - external_started) * 1000.0
+                    if isinstance(external_result, dict):
+                        external_result["external_admission_ms"] = external_ms
+                    self.kv_cache_manager.record_timing(
+                        "external_admission",
+                        external_ms,
+                        request_id=request_id,
+                        accepted=bool(external_result and external_result.get("accepted")),
+                        hit_tokens=int((external_result or {}).get("hit_tokens", 0) or 0),
+                        prompt_tokens=len(prompt_token_ids),
+                    )
                     logger.info(
                         "state_kv external_prefix_acquire request_id=%s prompt_tokens=%d "
                         "duration_ms=%.3f accepted=%s reason=%s hit_tokens=%d "
                         "validation_cache_hit=%s descriptor_cache_hit=%s",
                         request_id,
                         len(prompt_token_ids),
-                        (time.perf_counter() - external_started) * 1000.0,
+                        external_ms,
                         bool(external_result and external_result.get("accepted")),
                         (external_result or {}).get("reason", "absent"),
                         int((external_result or {}).get("hit_tokens", 0)),
@@ -2292,6 +2328,9 @@ class AsyncLLMEngine:
 
     def kv_events(self, *, since: int = 0, limit: int = 512) -> dict:
         return self.kv_cache_manager.event_batch(since=since, limit=limit)
+
+    def kv_timings(self, *, since: int = 0, limit: int = 512) -> dict:
+        return self.kv_cache_manager.timing_batch(since=since, limit=limit)
 
     def kv_snapshot(self) -> dict:
         return self.kv_cache_manager.cache_snapshot()

@@ -251,6 +251,14 @@ class KvCacheManager:
         self._event_seq = 0
         self._event_buffer: deque[dict] = deque(maxlen=8192)
         self._event_dropped = 0
+        # Request phase timings are diagnostic-only and intentionally kept in
+        # a separate ring from lifecycle events. A bounded in-process buffer
+        # lets benchmark runs attribute StateKV fixed cost without making
+        # timing persistence or a database a serving dependency.
+        self._timing_lock = threading.Lock()
+        self._timing_seq = 0
+        self._timing_buffer: deque[dict] = deque(maxlen=4096)
+        self._timing_dropped = 0
         self.blocks: list[KVCacheBlock] = []
         self.free_queue = FreeKVCacheBlockQueue()
         self.hash_to_block: dict[bytes, KVCacheBlock] = {}
@@ -419,6 +427,62 @@ class KvCacheManager:
                 "next_event_id": self._event_seq,
                 "gap": gap,
                 "dropped_events": self._event_dropped,
+            }
+
+    def record_timing(
+        self,
+        phase: str,
+        duration_ms: float,
+        *,
+        request_id: str | None = None,
+        state_id: str | None = None,
+        **metadata: object,
+    ) -> None:
+        """Record one bounded StateKV phase timing for offline attribution.
+
+        Timing is best-effort and never participates in cache admission,
+        ownership, or fallback. Callers pass only JSON scalar metadata so the
+        diagnostic endpoint cannot expose local block objects.
+        """
+        with self._timing_lock:
+            self._timing_seq += 1
+            timing = {
+                "timing_id": str(self._timing_seq),
+                "phase": str(phase),
+                "duration_ms": max(0.0, float(duration_ms)),
+            }
+            if request_id is not None:
+                timing["request_id"] = str(request_id)
+            if state_id is not None:
+                timing["state_id"] = str(state_id)
+            for key, value in metadata.items():
+                if value is None or isinstance(value, (str, int, float, bool)):
+                    timing[str(key)] = value
+            if len(self._timing_buffer) == self._timing_buffer.maxlen:
+                self._timing_dropped += 1
+            self._timing_buffer.append(timing)
+
+    def timing_batch(self, *, since: int = 0, limit: int = 512) -> dict:
+        """Return ordered StateKV phase timings and indicate ring loss."""
+        limit = max(1, min(int(limit), 2048))
+        with self._timing_lock:
+            values = list(self._timing_buffer)
+            first = int(values[0]["timing_id"]) if values else self._timing_seq + 1
+            gap = bool(values and int(since) + 1 < first)
+            selected = [
+                value for value in values
+                if int(value["timing_id"]) > int(since)
+            ][:limit]
+            return {
+                "protocol": "boom-kv-timings/1",
+                "worker_id": self.worker_id,
+                "replica_id": self.replica_id,
+                "runtime_epoch": self.runtime_epoch,
+                "cache_namespace": self.cache_namespace,
+                "timings": selected,
+                "next_timing_id": self._timing_seq,
+                "gap": gap,
+                "dropped_timings": self._timing_dropped,
             }
 
     def cache_snapshot(self) -> dict:
