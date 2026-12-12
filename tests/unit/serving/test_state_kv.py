@@ -413,6 +413,31 @@ def test_output_token_manifest_requires_count_and_identity_proof():
     assert wrong_identity["_output_token_proof"] == "identity_mismatch"
 
 
+def test_zero_token_output_proof_allows_prompt_manifest_reuse():
+    class _Tokenizer:
+        def encode(self, text):
+            return [7, 8, 9]
+
+    class _Engine:
+        tokenizer = _Tokenizer()
+
+    manifest = {
+        "append_safe": True,
+        "context_mode": "suffix_messages",
+        "canonical_prompt": "ignored",
+        "prompt_token_ids": [1, 2],
+        "output_token_ids": [],
+        "output_token_count": 0,
+        "output_token_digest": hashlib.sha256(b"[]").hexdigest(),
+        "output_token_proof": "exact",
+    }
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+
+    assert server._incremental_prompt_token_ids("suffix", manifest) == [1, 2, 7, 8, 9]
+    assert manifest["_output_token_proof"] == "matched"
+    assert manifest["_prompt_token_manifest_verified"] is True
+
+
 def test_server_decodes_compressed_prompt_manifest():
     class _Tokenizer:
         def encode(self, text):

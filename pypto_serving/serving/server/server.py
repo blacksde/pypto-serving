@@ -1051,7 +1051,13 @@ class ServingServer:
                     if prefix_ids[-overlap:] == suffix_ids[:overlap]:
                         suffix_ids = suffix_ids[overlap:]
                         break
-                if output_ids:
+                # An empty exact proof is meaningful for EOS/STOP before any
+                # sampled token.  It still proves that the persisted prompt
+                # boundary is unchanged, so mark it matched and allow the
+                # prompt pages to be reused.  Using truthiness here would
+                # silently downgrade zero-token terminal turns to the legacy
+                # path.
+                if output_ids is not None:
                     # Reusing output pages is enabled only when the exact
                     # sampled ids occur at the suffix boundary after the
                     # generation-marker overlap has been removed.  Any
