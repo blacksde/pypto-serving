@@ -173,6 +173,64 @@ def test_partial_page_loss_keeps_longest_contiguous_prefix_and_reports_hit():
     cache.detach_state_request("request-partial", result["block_ids"])
 
 
+def test_first_page_loss_is_safe_miss_and_drops_all_following_pages():
+    cache, physical = _resident_cache(blocks=2)
+    hashes = cache.compute_block_hashes(list(range(4)))
+    cache.open_state("agent-head-loss")
+    cache.publish_state(
+        "agent-head-loss",
+        [block.block_id for block in physical],
+        logical_length=4,
+        token_ids=list(range(4)),
+        block_hashes=hashes,
+    )
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+
+    cache._release_state_block(physical[0])
+    cache.release(physical[0])
+    result = cache.attach_state_request(
+        "agent-head-loss", "request-head-loss", block_hashes=hashes
+    )
+
+    assert result == {
+        "accepted": False,
+        "reason": "block_missing",
+        "hit_tokens": 0,
+    }
+    snapshot = cache.state_snapshot("agent-head-loss")
+    assert snapshot["status"] == "partial"
+    assert snapshot["logical_length"] == 0
+    assert snapshot["block_ids"] == []
+
+
+def test_last_page_loss_truncates_to_the_previous_complete_prefix():
+    cache, physical = _resident_cache(blocks=3)
+    hashes = cache.compute_block_hashes(list(range(6)))
+    cache.open_state("agent-tail-loss")
+    cache.publish_state(
+        "agent-tail-loss",
+        [block.block_id for block in physical],
+        logical_length=6,
+        token_ids=list(range(6)),
+        block_hashes=hashes,
+    )
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+
+    cache._release_state_block(physical[2])
+    cache.release(physical[2])
+    result = cache.attach_state_request(
+        "agent-tail-loss", "request-tail-loss", block_hashes=hashes
+    )
+
+    assert result["accepted"] is True
+    assert result["hit_tokens"] == 4
+    assert result["block_ids"] == [physical[0].block_id, physical[1].block_id]
+    snapshot = cache.state_snapshot("agent-tail-loss")
+    assert snapshot["status"] == "resident"
+    assert snapshot["logical_length"] == 4
+    cache.detach_state_request("request-tail-loss", result["block_ids"])
+
+
 def test_state_clear_turns_resident_state_into_safe_miss():
     cache, physical = _resident_cache(blocks=1)
     cache.open_state("agent-3")
