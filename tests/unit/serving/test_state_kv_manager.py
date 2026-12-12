@@ -291,6 +291,53 @@ def test_scheduler_publishes_state_before_releasing_request_pages():
     assert physical[0].ref_cnt == 1
 
 
+def test_length_finish_publishes_prompt_pages_only():
+    cache, physical = _resident_cache(blocks=2, block_size=2)
+    request = Request(
+        request_id="request-length-boundary",
+        prompt_token_ids=[11, 12],
+        output_token_ids=[13, 14],
+        max_new_tokens=2,
+        allocated_block_ids=[block.block_id for block in physical],
+        state_id="agent-length-boundary",
+    )
+    scheduler = Scheduler(SchedulerConfig(max_seq_len=8), cache)
+    scheduler.requests[request.request_id] = request
+    scheduler.finish_request(request.request_id, RequestStatus.FINISHED_LENGTH)
+
+    state = cache.state_snapshot("agent-length-boundary")
+    assert state["logical_length"] == 2
+    assert state["block_ids"] == [physical[0].block_id]
+    assert state["block_hashes"] == [
+        cache.compute_block_hashes(request.prompt_token_ids)[0].hex()
+    ]
+    assert physical[0].state_ref_cnt == 1
+    assert physical[1].state_ref_cnt == 0
+
+
+def test_eos_finish_can_publish_exact_output_pages():
+    cache, physical = _resident_cache(blocks=2, block_size=2)
+    request = Request(
+        request_id="request-eos-boundary",
+        prompt_token_ids=[11, 12],
+        output_token_ids=[13, 14],
+        max_new_tokens=2,
+        allocated_block_ids=[block.block_id for block in physical],
+        state_id="agent-eos-boundary",
+    )
+    scheduler = Scheduler(SchedulerConfig(max_seq_len=8), cache)
+    scheduler.requests[request.request_id] = request
+    scheduler.finish_request(request.request_id, RequestStatus.FINISHED_EOS)
+
+    state = cache.state_snapshot("agent-eos-boundary")
+    assert state["logical_length"] == 4
+    assert state["block_ids"] == [physical[0].block_id, physical[1].block_id]
+    assert state["block_hashes"] == [
+        block_hash.hex() for block_hash in cache.compute_block_hashes(request.all_token_ids)
+    ]
+    assert all(block.state_ref_cnt == 1 for block in physical)
+
+
 def test_scheduler_releases_source_generation_after_target_publish():
     cache, physical = _resident_cache(blocks=2)
     cache.open_state("source")

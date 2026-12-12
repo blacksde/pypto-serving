@@ -1434,12 +1434,49 @@ class Scheduler:
                 # with the same ids.  If the proof is absent or fails,
                 # attach_state_request returns a safe miss and the caller
                 # rebuilds the suffix from durable history.
-                full_token_ids = request.all_token_ids
+                # A max_new_tokens boundary is a valid response, but it is
+                # not a semantic turn boundary: the model may have been
+                # stopped immediately before an EOS/stop marker.  Keep the
+                # durable state lossless by publishing prompt pages only for
+                # FINISHED_LENGTH.  EOS/stop completions retain the exact
+                # prompt+output page chain and can be resumed through the
+                # output-token proof.
+                full_token_ids = (
+                    list(request.prompt_token_ids)
+                    if request.status is RequestStatus.FINISHED_LENGTH
+                    else request.all_token_ids
+                )
                 full_hashes = self.kv_cache_manager.compute_block_hashes(full_token_ids)
+                # The response-side manifest is built from request.block_hashes
+                # after the scheduler emits the terminal output.  The normal
+                # admission path initially computes prompt-only hashes, which
+                # is sufficient for native prefix lookup but incomplete for a
+                # state that also owns full pages produced by a long
+                # generation.  Publish the complete prompt+output chain so a
+                # later state attach can prove every retained page, including
+                # pages that end inside generated output.  This is lossless
+                # metadata only; no token or KV content is dropped.
+                request.block_hashes = full_hashes
                 full_page_count = len(full_token_ids) // self.kv_cache_manager.block_size
                 retained_tokens = full_page_count * self.kv_cache_manager.block_size
                 retained_block_ids = all_block_ids[:full_page_count]
                 retained_hashes = full_hashes[:full_page_count]
+                # Prefix caching normally learns prompt pages while the
+                # request is scheduled.  Generated pages are not in that
+                # prompt-only hash list, so finish-time publication must add
+                # them before build_kv_manifest() serializes hash→page
+                # entries.  Without this, a long response can own the pages
+                # in StateKV while its durable manifest stops at the prompt,
+                # making the next exact proof look like a false miss.
+                cache_end = min(full_page_count, len(all_block_ids))
+                if cache_end > request.num_blocks_cached:
+                    self.kv_cache_manager.cache_block_ids(
+                        all_block_ids,
+                        full_hashes,
+                        request.num_blocks_cached,
+                        cache_end,
+                    )
+                    request.num_blocks_cached = cache_end
                 prompt_page_size = (
                     self.kv_cache_manager.group_prefix_cache_alignment
                     if has_group_pages else self.kv_cache_manager.block_size
