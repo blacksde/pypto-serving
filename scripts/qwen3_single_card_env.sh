@@ -17,6 +17,9 @@ export PYPTO_QWEN3_PYTHON="${PYPTO_QWEN3_PYTHON:-$PYPTO_QWEN3_ENV_ROOT/bin/pytho
 export PATH="$PYPTO_QWEN3_ENV_ROOT/bin:$PATH"
 export PTOAS_ROOT="${PTOAS_ROOT:-$PYPTO_QWEN3_ENV_ROOT}"
 export LD_LIBRARY_PATH="$PYPTO_QWEN3_ENV_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Qwen3's qkpv_plan is a large fused kernel; the PyPTO default of 60 seconds
+# is too short on a cold device-local build.  Keep it overrideable for CI.
+export PYPTO_PTOAS_TIMEOUT_SECONDS="${PYPTO_PTOAS_TIMEOUT_SECONDS:-300}"
 if [[ ! -x "$PYPTO_QWEN3_PYTHON" ]]; then
   echo "PyPTO Python not executable: $PYPTO_QWEN3_PYTHON" >&2
   return 1 2>/dev/null || exit 1
