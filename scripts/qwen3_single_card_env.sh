@@ -22,14 +22,61 @@ export PTO2_MANUAL_MAX_SEQ="${PTO2_MANUAL_MAX_SEQ:-32768}"
 export PYPTO_CACHE="${PYPTO_CACHE:-1}"
 export PYPTO_CACHE_DIR="${PYPTO_CACHE_DIR:-/data/disk/yzc/stateful_infra/.pypto-jit-cache-32768}"
 
+# A READY artifact contains device-specific chip binaries.  Loading an
+# artifact produced on another NPU can appear healthy at the HTTP layer while
+# silently invalidating a benchmark (or fail later during a long prefill).
+# Keep this check in the launch environment so every serving entry point gets
+# the same fail-closed behavior.
+artifact_matches_device() {
+  local artifact="$1"
+  local device="$2"
+  "${PYPTO_QWEN3_PYTHON:-python3}" - "$artifact" "$device" <<'PY'
+import json
+import os
+import sys
+
+root = os.path.abspath(sys.argv[1])
+expected = str(sys.argv[2])
+try:
+    with open(os.path.join(root, "distributed_meta.json"), encoding="utf-8") as stream:
+        metadata = json.load(stream)
+    ids = metadata.get("distributed_config", {}).get("device_ids")
+except (OSError, TypeError, ValueError):
+    raise SystemExit(1)
+if not isinstance(ids, list) or expected not in {str(value) for value in ids}:
+    raise SystemExit(1)
+PY
+}
+
+artifact_device_ids() {
+  local artifact="$1"
+  "${PYPTO_QWEN3_PYTHON:-python3}" - "$artifact" <<'PY'
+import json
+import os
+import sys
+
+try:
+    with open(os.path.join(os.path.abspath(sys.argv[1]), "distributed_meta.json"), encoding="utf-8") as stream:
+        ids = json.load(stream).get("distributed_config", {}).get("device_ids")
+except (OSError, TypeError, ValueError):
+    ids = None
+print(",".join(str(value) for value in ids) if isinstance(ids, list) else "unknown")
+PY
+}
+
 # Optional explicit READY artifacts.  This is useful when the persistent cache
 # was produced by a compatible checkout but its source fingerprint no longer
 # matches the current working tree.  Each path is still loaded through
 # DistributedCompiledProgram.from_dir and therefore must contain chip binaries.
 latest_ready() {
   local stage="$1"
-  find "$PYPTO_CACHE_DIR/artifacts" -path "*/ready/next_levels/${stage}/kernel_config.py" \
-    -printf '%T@ %h/../..\n' 2>/dev/null | sort -nr | awk 'NR==1 {print $2}'
+  while read -r _timestamp candidate; do
+    if artifact_matches_device "$candidate" "${PYPTO_QWEN3_DEVICE}"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done < <(find "$PYPTO_CACHE_DIR/artifacts" -path "*/ready/next_levels/${stage}/kernel_config.py" \
+    -printf '%T@ %h/../..\n' 2>/dev/null | sort -nr)
 }
 # READY artifacts are tied to the device topology that produced them.  Keep
 # automatic loading for the validated single-card path, but allow a caller to
@@ -37,9 +84,29 @@ latest_ready() {
 # chip binary compiled for a different device can hang during static-tensor
 # upload before the HTTP server becomes ready.
 if [[ "${PYPTO_QWEN3_LOAD_ARTIFACTS:-1}" == "1" ]]; then
-  export PYPTO_QWEN3_PREFILL_ARTIFACT="${PYPTO_QWEN3_PREFILL_ARTIFACT:-$(latest_ready prefill_fwd)}"
-  export PYPTO_QWEN3_DECODE_ARTIFACT="${PYPTO_QWEN3_DECODE_ARTIFACT:-$(latest_ready decode_fwd)}"
-  export PYPTO_QWEN3_TOPK_SELECT_ARTIFACT="${PYPTO_QWEN3_TOPK_SELECT_ARTIFACT:-$(latest_ready topk_select_fwd)}"
+  for artifact_spec in \
+    "PYPTO_QWEN3_PREFILL_ARTIFACT:prefill_fwd" \
+    "PYPTO_QWEN3_DECODE_ARTIFACT:decode_fwd" \
+    "PYPTO_QWEN3_TOPK_SELECT_ARTIFACT:topk_select_fwd"; do
+    artifact_var="${artifact_spec%%:*}"
+    artifact_stage="${artifact_spec##*:}"
+    artifact_path="${!artifact_var:-}"
+    if [[ -n "$artifact_path" ]]; then
+      if ! artifact_matches_device "$artifact_path" "${PYPTO_QWEN3_DEVICE}"; then
+        echo "${artifact_var} is incompatible with NPU${PYPTO_QWEN3_DEVICE}: device_ids=$(artifact_device_ids "$artifact_path") path=$artifact_path" >&2
+        return 1 2>/dev/null || exit 1
+      fi
+      export "$artifact_var=$artifact_path"
+    else
+      artifact_path="$(latest_ready "$artifact_stage" || true)"
+      if [[ -n "$artifact_path" ]]; then
+        export "$artifact_var=$artifact_path"
+      else
+        echo "no device-local READY ${artifact_stage} artifact for NPU${PYPTO_QWEN3_DEVICE}; falling back to JIT compilation" >&2
+        unset "$artifact_var"
+      fi
+    fi
+  done
 else
   unset PYPTO_QWEN3_PREFILL_ARTIFACT PYPTO_QWEN3_DECODE_ARTIFACT PYPTO_QWEN3_TOPK_SELECT_ARTIFACT
 fi
