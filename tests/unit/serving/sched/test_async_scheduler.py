@@ -617,6 +617,51 @@ def test_single_dispatch_limit_counts_only_uncached_prompt_suffix():
     assert cached_block.ref_cnt == 0
 
 
+def test_state_kv_capacity_reclaim_is_reached_from_scheduler_allocation():
+    """A parked state must be evicted before scheduler reports no capacity."""
+    manager = KvCacheManager(
+        num_blocks=2,
+        block_size=2,
+        enable_prefix_cache=True,
+        enable_state_kv=True,
+    )
+    resident = manager.allocate_blocks(1)
+    assert resident is not None
+    manager.open_state("parked-state")
+    manager.publish_state(
+        "parked-state",
+        [resident[0].block_id],
+        logical_length=2,
+        token_ids=[1, 2],
+        block_hashes=[manager.compute_block_hashes([1, 2])[0]],
+    )
+    manager.release_blocks_by_ids([resident[0].block_id])
+    manager.park_state("parked-state")
+    assert manager.num_free_blocks == 1
+
+    scheduler = Scheduler(
+        SchedulerConfig(
+            enable_prefix_cache=True,
+            max_num_scheduled_tokens=4,
+            max_prefill_tokens_per_request=4,
+            max_seq_len=8,
+        ),
+        manager,
+    )
+    request = Request("capacity-waiter", [3, 4, 5, 6], max_new_tokens=1)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    assert output.scheduled_requests
+    assert output.scheduled_requests[0].request.request_id == request.request_id
+    assert manager.state_snapshot("parked-state")["status"] == "evicted"
+    evictions = [
+        event for event in manager.event_batch()["events"]
+        if event["type"] == "state_evicted"
+    ]
+    assert evictions[-1]["reason"] == "capacity"
+
+
 @pytest.mark.parametrize(
     ("config_overrides", "expected_waves", "expected_first_waiting"),
     [

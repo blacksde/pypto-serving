@@ -1298,8 +1298,11 @@ class Scheduler:
     def _try_allocate_blocks(self, request: Request, num_blocks: int) -> bool:
         if num_blocks <= 0:
             return True
-        if self.kv_cache_manager.num_free_blocks < num_blocks:
-            return False
+        # Let the allocator perform StateKV pressure reclamation.  A parked
+        # state owns pages outside the ordinary free queue, so checking
+        # ``num_free_blocks`` here would reject the request before
+        # ``allocate_blocks`` can evict an inactive state and emit the durable
+        # ``state_evicted(reason=capacity)`` event.
         block_ids = self.kv_cache_manager.allocate_block_ids(num_blocks)
         if block_ids is None:
             return False
