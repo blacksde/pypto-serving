@@ -280,6 +280,43 @@ def test_last_page_loss_truncates_to_the_previous_complete_prefix():
     cache.detach_state_request("request-tail-loss", result["block_ids"])
 
 
+def test_output_page_loss_keeps_prompt_prefix_for_rebuild():
+    """An evicted output page must fall back to the suffix after prompt KV.
+
+    StateKV does not need to know which token came from generation: the
+    contiguous physical scan truncates at the first missing page.  Keeping
+    the earlier pages lets the next request attach the prompt prefix while
+    rebuilding the missing output tail from durable history.
+    """
+    cache, physical = _resident_cache(blocks=4, block_size=2)
+    tokens = list(range(8))
+    hashes = cache.compute_block_hashes(tokens)
+    cache.open_state("agent-output-page")
+    cache.publish_state(
+        "agent-output-page",
+        [block.block_id for block in physical],
+        logical_length=8,
+        token_ids=tokens,
+        block_hashes=hashes,
+    )
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+
+    # The last page represents the generated output tail in this synthetic
+    # checkpoint.  Drop its physical reference without clearing the state
+    # metadata, matching a stale page observed after a cache restart.
+    cache._release_state_block(physical[-1])
+    cache.release(physical[-1])
+    resumed = cache.attach_state_request(
+        "agent-output-page", "request-output-page", block_hashes=hashes
+    )
+
+    assert resumed["accepted"] is True
+    assert resumed["hit_tokens"] == 6
+    assert resumed["block_ids"] == [block.block_id for block in physical[:3]]
+    assert cache.state_snapshot("agent-output-page")["logical_length"] == 6
+    cache.detach_state_request("request-output-page", resumed["block_ids"])
+
+
 def test_state_clear_turns_resident_state_into_safe_miss():
     cache, physical = _resident_cache(blocks=1)
     cache.open_state("agent-3")
