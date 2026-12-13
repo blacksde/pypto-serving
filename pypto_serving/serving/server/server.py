@@ -1091,9 +1091,20 @@ class ServingServer:
                         )
                         if proof_offset < 0:
                             plan["_output_token_proof"] = "suffix_token_mismatch"
-                            return None
+                            # The output page is not proven reusable, but the
+                            # prompt manifest and chained prefix are still
+                            # independently valid.  Keep the combined
+                            # prefix+suffix token sequence so state-owned
+                            # prompt pages can be attached; the engine only
+                            # treats ``matched`` as permission to reuse
+                            # output pages.  Returning None here would leave
+                            # the server with the suffix-only prompt and could
+                            # silently drop the long history.
+                        else:
+                            plan["_output_token_proof"] = "matched"
+                    else:
+                        plan["_output_token_proof"] = "matched"
                     plan["_output_token_proof_offset"] = proof_offset
-                    plan["_output_token_proof"] = "matched"
         except (TypeError, ValueError, AttributeError):
             return None
         # The Gateway digest check covers the complete persisted prefix, the

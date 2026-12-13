@@ -444,6 +444,34 @@ def test_output_token_proof_allows_qwen_assistant_marker_prefix():
     assert manifest["_prompt_token_manifest_verified"] is True
 
 
+def test_output_token_suffix_mismatch_keeps_prompt_prefix_reuse():
+    class _Tokenizer:
+        def encode(self, text):
+            return [9, 10, 11] if text == "suffix" else []
+
+    class _Engine:
+        tokenizer = _Tokenizer()
+
+    output_ids = [7, 8]
+    manifest = {
+        "append_safe": True,
+        "context_mode": "suffix_messages",
+        "canonical_prompt": "ignored",
+        "prompt_token_ids": [1, 2],
+        "output_token_ids": output_ids,
+        "output_token_count": len(output_ids),
+        "output_token_digest": hashlib.sha256(
+            json.dumps(output_ids, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "output_token_proof": "exact",
+    }
+    server = ServingServer(_Engine(), "Qwen3-14B", GenerateConfig())
+
+    assert server._incremental_prompt_token_ids("suffix", manifest) == [1, 2, 9, 10, 11]
+    assert manifest["_output_token_proof"] == "suffix_token_mismatch"
+    assert "_prompt_token_manifest_verified" not in manifest
+
+
 def test_zero_token_output_proof_allows_prompt_manifest_reuse():
     class _Tokenizer:
         def encode(self, text):
