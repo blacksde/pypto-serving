@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -290,6 +291,16 @@ class Scheduler:
         # chunked prefill cannot starve already-ready decode work (and vice
         # versa). Decode goes first when both kinds of work initially coexist.
         self._next_grouped_cache_phase = "decode"
+        # Reusing pages that end inside sampled output is an experimental
+        # extension of StateKV.  A page can be token-valid and still expose a
+        # model/runtime boundary bug when it is attached to a newly rendered
+        # Responses prompt.  Keep the P0 path prompt-only until the output
+        # page proof has a real-NPU replay.  The opt-in is deliberately an
+        # environment switch so the default serving path remains safe without
+        # changing the public configuration ABI.
+        self._state_kv_output_pages = os.getenv(
+            "BOOM_STATE_KV_OUTPUT_PAGES", "0"
+        ).strip().lower() in {"1", "true", "yes", "on"}
 
     def add_request(self, request: Request) -> None:
         prompt_len = len(request.prompt_token_ids)
@@ -1430,52 +1441,61 @@ class Scheduler:
             state_publish_started = time.perf_counter()
             try:
                 state_epoch = request.state_epoch if request.state_epoch is not None else 0
-                # State ownership is lossless.  Retain every complete page
-                # whose exact token sequence is known locally (prompt plus
-                # sampled output), including a FINISHED_LENGTH response.  A
-                # length boundary is still a valid canonical output: the
-                # manifest carries the complete output ids, digest, finish
-                # reason and tokenizer/template identity.  Gateway only puts
-                # those pages in a later request's attach plan after proving
-                # that the newly rendered suffix starts with the exact ids;
-                # a missing or failed proof is a safe prompt-page fallback.
-                full_token_ids = request.all_token_ids
-                full_hashes = self.kv_cache_manager.compute_block_hashes(full_token_ids)
-                # The response-side manifest is built from request.block_hashes
-                # after the scheduler emits the terminal output.  The normal
-                # admission path initially computes prompt-only hashes, which
-                # is sufficient for native prefix lookup but incomplete for a
-                # state that also owns full pages produced by a long
-                # generation.  Publish the complete prompt+output chain so a
-                # later state attach can prove every retained page, including
-                # pages that end inside generated output.  This is lossless
-                # metadata only; no token or KV content is dropped.
-                request.block_hashes = full_hashes
-                full_page_count = len(full_token_ids) // self.kv_cache_manager.block_size
-                retained_tokens = full_page_count * self.kv_cache_manager.block_size
-                retained_block_ids = all_block_ids[:full_page_count]
-                retained_hashes = full_hashes[:full_page_count]
-                # Prefix caching normally learns prompt pages while the
-                # request is scheduled.  Generated pages are not in that
-                # prompt-only hash list, so finish-time publication must add
-                # them before build_kv_manifest() serializes hash→page
-                # entries.  Without this, a long response can own the pages
-                # in StateKV while its durable manifest stops at the prompt,
-                # making the next exact proof look like a false miss.
-                cache_end = min(full_page_count, len(all_block_ids))
-                if cache_end > request.num_blocks_cached:
-                    self.kv_cache_manager.cache_block_ids(
-                        all_block_ids,
-                        full_hashes,
-                        request.num_blocks_cached,
-                        cache_end,
-                    )
-                    request.num_blocks_cached = cache_end
+                # State ownership is lossless.  The default P0 path retains
+                # complete prompt pages only.  Pages ending inside sampled
+                # output remain ordinary request pages until the output-page
+                # proof has passed a real-NPU replay; this avoids attaching a
+                # page whose token boundary is valid in isolation but does
+                # not match the next Responses rendering.  The experimental
+                # opt-in retains the previous prompt+output behavior.
                 prompt_page_size = (
                     self.kv_cache_manager.group_prefix_cache_alignment
                     if has_group_pages else self.kv_cache_manager.block_size
                 )
                 prompt_page_count = len(request.prompt_token_ids) // prompt_page_size
+                if self._state_kv_output_pages:
+                    full_token_ids = request.all_token_ids
+                    full_hashes = self.kv_cache_manager.compute_block_hashes(full_token_ids)
+                    # The experimental output-page path publishes the complete
+                    # prompt+output chain.  This is lossless metadata only;
+                    # token/page reuse still requires the exact proof in the
+                    # Gateway and server paths.
+                    full_page_count = len(full_token_ids) // self.kv_cache_manager.block_size
+                    retain_page_count = full_page_count
+                    retained_tokens = retain_page_count * prompt_page_size
+                    retained_block_ids = all_block_ids[:retain_page_count]
+                    retained_hashes = full_hashes[:retain_page_count]
+                    # Generated pages are not in the prompt-only hash list, so
+                    # add them to the ordinary prefix index only for the
+                    # explicit output-page experiment.
+                    cache_end = min(full_page_count, len(all_block_ids))
+                    if cache_end > request.num_blocks_cached:
+                        self.kv_cache_manager.cache_block_ids(
+                            all_block_ids,
+                            full_hashes,
+                            request.num_blocks_cached,
+                            cache_end,
+                        )
+                        request.num_blocks_cached = cache_end
+                else:
+                    # P0 prompt-only publication avoids hashing, indexing and
+                    # pinning sampled output pages.  The durable output token
+                    # proof remains in the response manifest, while the
+                    # state-owned page chain contains only prompt tokens.
+                    retained_tokens = prompt_page_count * prompt_page_size
+                    retained_block_ids = all_block_ids[:prompt_page_count]
+                    prompt_hashes = self.kv_cache_manager.compute_block_hashes(
+                        request.prompt_token_ids
+                    )
+                    retained_hashes = prompt_hashes[:prompt_page_count]
+                retained_token_ids = request.prompt_token_ids[:retained_tokens]
+                if has_group_pages:
+                    retained_token_ids = request.prompt_token_ids[: prompt_page_count * prompt_page_size]
+                # The response manifest must describe exactly the pages that
+                # StateKV owns.  Keeping the full request hash chain here
+                # would publish output-page descriptors to Gateway even when
+                # those pages were deliberately released from the state.
+                request.block_hashes = retained_hashes
                 retained_group_ids = {
                     # Grouped/checkpoint caches have model-specific boundary
                     # semantics; keep their established prompt-only policy
@@ -1500,9 +1520,7 @@ class Scheduler:
                         if has_group_pages else retained_tokens
                     ),
                     token_ids=(
-                        full_token_ids[:retained_tokens]
-                        if not has_group_pages
-                        else request.prompt_token_ids[: prompt_page_count * prompt_page_size]
+                        retained_token_ids
                     ),
                     block_hashes=retained_hashes,
                     block_ids_by_group=(retained_group_ids if has_group_pages else None),

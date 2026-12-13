@@ -175,6 +175,12 @@ class StateEvictRequest(BaseModel):
     reason: str = "pressure"
 
 
+class StateDropPageRequest(BaseModel):
+    """Internal NPU replay hook for one physically missing state page."""
+
+    page_index: int = Field(ge=0)
+
+
 class StateReconcileRequest(BaseModel):
     snapshot: dict = Field(default_factory=dict)
 
@@ -269,6 +275,11 @@ class ServingServer:
         self.app.add_api_route("/internal/states/reconcile", self._state_reconcile, methods=["POST"])
         self.app.add_api_route("/internal/states/{state_id}/snapshot", self._state_snapshot, methods=["GET"])
         self.app.add_api_route("/internal/states/{state_id}/evict", self._state_evict, methods=["POST"])
+        self.app.add_api_route(
+            "/internal/states/{state_id}/drop-page",
+            self._state_drop_page,
+            methods=["POST"],
+        )
         self.app.add_api_route("/internal/states/{state_id}/release", self._state_release, methods=["POST"])
         if getattr(self.engine, "metrics", None) is not None:
             self.app.add_api_route("/metrics", self._metrics, methods=["GET"])
@@ -367,6 +378,20 @@ class ServingServer:
             return JSONResponse({"enabled": False}, status_code=404)
         try:
             return JSONResponse(evict(state_id, reason=request.reason))
+        except ValueError as error:
+            return JSONResponse({"status": "error", "reason": str(error)}, status_code=409)
+
+    async def _state_drop_page(
+        self, state_id: str, request: StateDropPageRequest
+    ) -> JSONResponse:
+        """Drop one physical page for the real-NPU partial-mapping replay."""
+        drop_page = getattr(self.engine, "kv_cache_manager", None)
+        drop_page = getattr(drop_page, "state_kv_manager", None)
+        drop_page = getattr(drop_page, "debug_drop_page", None)
+        if drop_page is None:
+            return JSONResponse({"enabled": False}, status_code=404)
+        try:
+            return JSONResponse(drop_page(state_id, request.page_index))
         except ValueError as error:
             return JSONResponse({"status": "error", "reason": str(error)}, status_code=409)
 

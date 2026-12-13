@@ -187,6 +187,33 @@ def test_partial_page_loss_keeps_longest_contiguous_prefix_and_reports_hit():
     cache.detach_state_request("request-partial", result["block_ids"])
 
 
+def test_debug_drop_page_leaves_manifest_for_next_physical_scan():
+    cache, physical = _resident_cache(blocks=3)
+    hashes = cache.compute_block_hashes(list(range(6)))
+    cache.open_state("agent-debug-drop")
+    cache.publish_state(
+        "agent-debug-drop",
+        [block.block_id for block in physical],
+        logical_length=6,
+        token_ids=list(range(6)),
+        block_hashes=hashes,
+    )
+    cache.release_blocks_by_ids([block.block_id for block in physical])
+
+    dropped = cache.state_kv_manager.debug_drop_page("agent-debug-drop", 1)
+    assert dropped["status"] == "physical_page_dropped"
+    # The mapping still contains the old page until attach performs the
+    # contiguous physical scan.
+    assert len(cache.state_snapshot("agent-debug-drop")["block_ids"]) == 3
+    resumed = cache.attach_state_request(
+        "agent-debug-drop", "request-debug-drop", block_hashes=hashes
+    )
+    assert resumed["accepted"] is True
+    assert resumed["hit_tokens"] == 2
+    assert cache.state_snapshot("agent-debug-drop")["logical_length"] == 2
+    cache.detach_state_request("request-debug-drop", resumed["block_ids"])
+
+
 def test_partial_resolver_proof_is_valid_for_remaining_contiguous_prefix():
     """A DB resolver may omit hashes after a page was evicted.
 
@@ -504,7 +531,7 @@ def test_scheduler_publishes_state_before_releasing_request_pages():
     assert physical[0].ref_cnt == 1
 
 
-def test_length_finish_publishes_output_pages_with_exact_manifest_proof():
+def test_length_finish_defaults_to_prompt_pages_until_output_replay_is_proven():
     cache, physical = _resident_cache(blocks=2, block_size=2)
     request = Request(
         request_id="request-length-boundary",
@@ -519,15 +546,16 @@ def test_length_finish_publishes_output_pages_with_exact_manifest_proof():
     scheduler.finish_request(request.request_id, RequestStatus.FINISHED_LENGTH)
 
     state = cache.state_snapshot("agent-length-boundary")
-    assert state["logical_length"] == 4
-    assert state["block_ids"] == [physical[0].block_id, physical[1].block_id]
+    assert state["logical_length"] == 2
+    assert state["block_ids"] == [physical[0].block_id]
     assert state["block_hashes"] == [
-        block_hash.hex() for block_hash in cache.compute_block_hashes(request.all_token_ids)
+        block_hash.hex() for block_hash in cache.compute_block_hashes(request.prompt_token_ids)
     ]
-    assert all(block.state_ref_cnt == 1 for block in physical)
+    assert physical[0].state_ref_cnt == 1
+    assert physical[1].state_ref_cnt == 0
 
 
-def test_eos_finish_can_publish_exact_output_pages():
+def test_eos_finish_defaults_to_prompt_pages_until_output_replay_is_proven():
     cache, physical = _resident_cache(blocks=2, block_size=2)
     request = Request(
         request_id="request-eos-boundary",
@@ -542,12 +570,13 @@ def test_eos_finish_can_publish_exact_output_pages():
     scheduler.finish_request(request.request_id, RequestStatus.FINISHED_EOS)
 
     state = cache.state_snapshot("agent-eos-boundary")
-    assert state["logical_length"] == 4
-    assert state["block_ids"] == [physical[0].block_id, physical[1].block_id]
+    assert state["logical_length"] == 2
+    assert state["block_ids"] == [physical[0].block_id]
     assert state["block_hashes"] == [
-        block_hash.hex() for block_hash in cache.compute_block_hashes(request.all_token_ids)
+        block_hash.hex() for block_hash in cache.compute_block_hashes(request.prompt_token_ids)
     ]
-    assert all(block.state_ref_cnt == 1 for block in physical)
+    assert physical[0].state_ref_cnt == 1
+    assert physical[1].state_ref_cnt == 0
 
 
 def test_scheduler_releases_source_generation_after_target_publish():

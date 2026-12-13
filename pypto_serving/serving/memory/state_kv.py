@@ -598,6 +598,44 @@ class StateKVManager:
                 return {"state_id": state_id, "status": "missing"}
             return self._evict_entry_locked(entry, reason=reason)
 
+    def debug_drop_page(self, state_id: str, page_index: int) -> dict:
+        """Release one physical page while retaining the state manifest.
+
+        This internal replay hook models a page disappearing from the
+        allocator before its event reaches Gateway.  The next attach performs
+        the normal contiguous scan, truncates at the missing page, emits the
+        partial event and rebuilds the durable suffix.  It is intentionally
+        separate from normal eviction so production lifecycle callers cannot
+        request a non-contiguous state mutation.
+        """
+        self._require_enabled()
+        try:
+            page_index = int(page_index)
+        except (TypeError, ValueError) as error:
+            raise StateKVError("page_index must be an integer") from error
+        with self._lock:
+            entry = self._states.get(state_id)
+            if entry is None:
+                raise StateKVError("state_missing")
+            if page_index < 0 or page_index >= len(entry.block_ids):
+                raise StateKVError("page_index_out_of_range")
+            block = self._block(entry.block_ids[page_index])
+            if block is None or block.ref_cnt <= 0:
+                raise StateKVError("block_missing")
+            self.cache._release_state_block(block)
+            # Published prompt pages also carry the ordinary prefix-index
+            # reference.  Drop that reference here so the allocator observes
+            # a genuinely absent physical page rather than a still-resident
+            # page whose state owner was merely detached.
+            if block.ref_cnt > 0:
+                self.cache.release(block)
+            return {
+                "state_id": state_id,
+                "page_index": page_index,
+                "status": "physical_page_dropped",
+                "snapshot": entry.snapshot(),
+            }
+
     def reclaim_for_allocation(self, required_blocks: int) -> dict:
         """Evict inactive state pages when the allocator needs capacity.
 
