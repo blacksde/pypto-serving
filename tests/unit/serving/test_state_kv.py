@@ -469,7 +469,7 @@ def test_output_token_suffix_mismatch_keeps_prompt_prefix_reuse():
 
     assert server._incremental_prompt_token_ids("suffix", manifest) == [1, 2, 9, 10, 11]
     assert manifest["_output_token_proof"] == "suffix_token_mismatch"
-    assert "_prompt_token_manifest_verified" not in manifest
+    assert manifest["_prompt_token_manifest_verified"] is True
 
 
 def test_zero_token_output_proof_allows_prompt_manifest_reuse():

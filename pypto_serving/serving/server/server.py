@@ -1112,7 +1112,9 @@ class ServingServer:
         # are marked reusable only after their exact token proof succeeds.
         # Keep this request-local marker out of persisted authority; the
         # engine uses it solely to reuse resolver page hashes during attach.
-        if plan.get("_output_token_proof") in {"not_present", "matched"}:
+        if plan.get("_output_token_proof") in {
+            "not_present", "matched", "suffix_token_mismatch"
+        }:
             plan["_prompt_token_manifest_verified"] = True
         combined = list(prefix_ids)
         combined.extend(suffix_ids)
