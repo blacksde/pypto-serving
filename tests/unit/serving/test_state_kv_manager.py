@@ -635,6 +635,31 @@ def test_grouped_state_owns_and_evicts_all_cache_families():
     assert all(block.ref_cnt == 0 for pool in cache._group_pools.values() for block in pool.blocks)
 
 
+def test_grouped_manifest_preserves_each_cache_family_for_state_resume():
+    cache = KvCacheManager(enable_prefix_cache=True, enable_state_kv=True)
+    cache.init_groups(
+        (
+            KVCacheGroupSpec("ori", (0,), KVCacheSpec(2, 1), 8, num_blocks=8),
+            KVCacheGroupSpec("mtp", (1,), KVCacheSpec(2, 1), 8, num_blocks=8),
+        ),
+        max_batch_size=1,
+    )
+    token_ids = [1, 2, 3, 4]
+    tables = cache.ensure_group_blocks("manifest-producer", len(token_ids), partition=0)
+    hashes = cache.compute_group_block_hashes(token_ids)
+    manifest = cache.build_manifest(
+        token_ids,
+        group_block_hashes=hashes,
+        group_block_ids=tables,
+        group_partition=0,
+    )
+    assert manifest["blocks"] == []
+    assert set(manifest["groups"]) == {"ori", "mtp"}
+    assert all(len(rows) == 2 for rows in manifest["groups"].values())
+    assert manifest["cache_partition"] == 0
+    cache.release_all_group_requests("manifest-producer")
+
+
 def test_grouped_partial_resolver_proof_is_valid_for_surviving_pages():
     cache = KvCacheManager(enable_prefix_cache=True, enable_state_kv=True)
     cache.init_groups(

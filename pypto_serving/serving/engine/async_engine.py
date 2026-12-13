@@ -251,6 +251,13 @@ class TokenOutput:
     prompt_token_ids: tuple[int, ...] = ()
     prefix_cache_hit_tokens: int = 0
     prefix_block_hashes: tuple[bytes, ...] = ()
+    # Grouped cache metadata is terminal-only for the same reason as the
+    # default page manifest.  It is address-free: hashes identify the logical
+    # prefix while block ids/partition are only used by the local StateKV
+    # manager to adopt resident pages.
+    group_block_hashes: dict[str, tuple[bytes, ...]] = field(default_factory=dict)
+    group_block_ids: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    group_partition: int | None = None
     external_plan_result: dict | None = None
 
 
@@ -1873,6 +1880,22 @@ class ReplicaEngineCore:
                     if req_output.finished
                     else ()
                 ),
+                group_block_hashes=(
+                    {name: tuple(values) for name, values in ctx.request.group_block_hashes.items()}
+                    if req_output.finished
+                    else {}
+                ),
+                group_block_ids=(
+                    {name: tuple(int(value) for value in values)
+                     for name, values in ctx.request.allocated_group_block_ids.items()}
+                    if req_output.finished
+                    else {}
+                ),
+                group_partition=(
+                    int(ctx.request.cache_partition)
+                    if req_output.finished and ctx.request.cache_partition is not None
+                    else None
+                ),
                 external_plan_result=(
                     dict(ctx.request.external_plan_result)
                     if req_output.finished and ctx.request.external_plan_result is not None
@@ -2366,6 +2389,9 @@ class AsyncLLMEngine:
             output_finish_reason=output.finish_reason,
             prefix_cache_hit_tokens=output.prefix_cache_hit_tokens,
             block_hashes=output.prefix_block_hashes,
+            group_block_hashes=output.group_block_hashes,
+            group_block_ids=output.group_block_ids,
+            group_partition=output.group_partition,
             plan_result=plan_result,
             canonical_prompt=canonical_prompt,
         )

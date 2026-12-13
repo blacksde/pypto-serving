@@ -812,6 +812,9 @@ class KvCacheManager:
         output_finish_reason: str | None = None,
         prefix_cache_hit_tokens: int = 0,
         block_hashes: Sequence[bytes] = (),
+        group_block_hashes: dict[str, Sequence[bytes]] | None = None,
+        group_block_ids: dict[str, Sequence[int]] | None = None,
+        group_partition: int | None = None,
         plan_result: dict | None = None,
         canonical_prompt: str | None = None,
     ) -> dict:
@@ -851,6 +854,42 @@ class KvCacheManager:
             "prefix_cache_hit_tokens": effective_hit_tokens,
             "blocks": blocks,
         }
+        # Grouped cache families have independent physical page namespaces.
+        # Persist one address-free descriptor list per family so Gateway can
+        # compute the shortest shared prefix and PyPTO can later attach all
+        # families atomically.  Legacy/default manifests keep the existing
+        # ``blocks`` representation for compatibility.
+        if group_block_hashes and group_block_ids and group_partition is not None and self.has_groups:
+            groups: dict[str, list[dict]] = {}
+            for name, hashes_for_group in group_block_hashes.items():
+                ids_for_group = list(group_block_ids.get(name, ()))
+                pool = self._group_pools.get(name)
+                if pool is None:
+                    continue
+                token_capacity = pool.spec.spec.token_capacity
+                entries: list[dict] = []
+                for index, (block_hash, block_id) in enumerate(
+                    zip(hashes_for_group, ids_for_group)
+                ):
+                    try:
+                        block = pool.block_from_local_id(int(group_partition), int(block_id))
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    entries.append({
+                        "group": name,
+                        "block_index": index,
+                        "token_start": index * token_capacity,
+                        "token_count": token_capacity,
+                        "prefix_hash": bytes(block_hash).hex(),
+                        "block_handle": self._block_handle(block, bytes(block_hash)),
+                        "partition": int(group_partition),
+                        "status": "valid",
+                    })
+                groups[name] = entries
+            if groups and all(groups.values()):
+                result["groups"] = groups
+                result["blocks"] = []
+                result["cache_partition"] = int(group_partition)
         # Keep the identity that generated the token sequence beside the
         # address-free page manifest.  ``cache_namespace`` already fences the
         # physical cache, but these explicit fields let Gateway reject a
