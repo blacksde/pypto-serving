@@ -872,9 +872,49 @@ class KvCacheManager:
     ) -> dict:
         """Build an address-free manifest for the completed prompt."""
         hashes = list(block_hashes) or self.compute_block_hashes(list(prompt_token_ids))
+        # A StateKV continuation can arrive after the request-level prefix
+        # index was cleared.  The state owner still pins the physical pages,
+        # and admission returns their ids together with the exact hash proof,
+        # but ``hash_to_block`` deliberately no longer contains those pages.
+        # Prefer the normal hash index and fall back to this request-owned
+        # proof/id pair so the next generation persists the complete page
+        # chain instead of only the newly allocated suffix.
+        plan_block_ids = (plan_result or {}).get("block_ids", ())
+        # State admission returns the pinned prefix hashes as
+        # ``block_hashes`` in the generic external path.  The StateKV path
+        # carries the complete chain under ``all_block_hashes`` after it
+        # extends the proof across the newly appended suffix.
+        plan_block_hashes = (plan_result or {}).get("block_hashes", ())
+        if not plan_block_hashes:
+            plan_block_hashes = (plan_result or {}).get("all_block_hashes", ())
+
+        def block_for_manifest(index: int, block_hash: bytes) -> KVCacheBlock | None:
+            block = self.hash_to_block.get(block_hash)
+            if block is not None:
+                return block
+            if index >= len(plan_block_ids) or index >= len(plan_block_hashes):
+                return None
+            proof_hash = plan_block_hashes[index]
+            if isinstance(proof_hash, str):
+                try:
+                    proof_hash = bytes.fromhex(proof_hash)
+                except ValueError:
+                    return None
+            if not isinstance(proof_hash, (bytes, bytearray)) or bytes(proof_hash) != block_hash:
+                return None
+            try:
+                block_id = int(plan_block_ids[index])
+                block = self.blocks[block_id]
+            except (IndexError, TypeError, ValueError):
+                return None
+            # A stale admission result must not resurrect a free page.  A
+            # state-owned page has a positive ref count even after the native
+            # request index has been cleared.
+            return block if block.ref_cnt > 0 else None
+
         blocks = []
         for index, block_hash in enumerate(hashes):
-            block = self.hash_to_block.get(block_hash)
+            block = block_for_manifest(index, block_hash)
             if block is None:
                 continue
             blocks.append({

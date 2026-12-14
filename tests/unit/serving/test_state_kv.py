@@ -245,6 +245,59 @@ def test_manifest_publishes_external_plan_hit_when_local_counter_is_zero():
     assert manifest["prefix_cache_hit_tokens"] == 2
 
 
+def test_manifest_keeps_state_owned_prefix_after_request_index_clear():
+    """A resumed state must publish its old pages into the next manifest.
+
+    ``clear_request_prefix_cache`` models the request-level miss used by the
+    StateKV benchmark.  It removes ``hash_to_block`` entries but intentionally
+    leaves state-owned pages resident.  Manifest construction therefore has
+    to use the admission proof/id pair for the stable prefix and the normal
+    index for newly allocated suffix pages.
+    """
+    cache = KvCacheManager(num_blocks=3, block_size=2, enable_state_kv=True)
+    cache.configure_identity(model_id="Qwen3-14B")
+    physical = cache.allocate_blocks(2)
+    assert physical is not None
+    # The serving cache intentionally retains only complete prompt pages.  A
+    # three-token source therefore owns one two-token page, while the
+    # five-token continuation has one newly completed suffix page.
+    previous_prompt = [1, 2, 3]
+    current_prompt = previous_prompt + [4, 5]
+    previous_hashes = cache.compute_block_hashes(previous_prompt)
+    current_hashes = cache.compute_block_hashes(current_prompt)
+    cache.cache_block(physical[0], previous_hashes[0])
+
+    cache.open_state("state-source")
+    cache.publish_state(
+        "state-source",
+        [physical[0].block_id],
+        logical_length=2,
+        token_ids=previous_prompt,
+        block_hashes=previous_hashes,
+    )
+    cache.release_blocks_by_ids([physical[0].block_id])
+    cache.clear_request_prefix_cache()
+
+    resumed = cache.attach_state_request(
+        "state-source",
+        "request-continuation",
+        block_hashes=previous_hashes,
+    )
+    assert resumed["accepted"] is True
+    cache.cache_block(physical[1], current_hashes[1])
+
+    manifest = cache.build_manifest(
+        current_prompt,
+        block_hashes=current_hashes,
+        plan_result={**resumed, "all_block_hashes": current_hashes},
+    )
+    assert [block["block_index"] for block in manifest["blocks"]] == [0, 1]
+    assert [block["prefix_hash"] for block in manifest["blocks"]] == [
+        value.hex() for value in current_hashes
+    ]
+    cache.detach_state_request("request-continuation")
+
+
 def test_manifest_external_plan_is_json_serializable():
     cache = KvCacheManager(num_blocks=2, block_size=2, enable_prefix_cache=True)
     cache.configure_identity(model_id="Qwen3-14B")
