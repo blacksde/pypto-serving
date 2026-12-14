@@ -2361,6 +2361,10 @@ class AsyncLLMEngine:
     def clear_kv_cache(self) -> dict:
         return self.kv_cache_manager.clear_prefix_cache()
 
+    def clear_request_kv_cache(self) -> dict:
+        """Clear native request prefix indexes but retain StateKV owners."""
+        return self.kv_cache_manager.clear_request_prefix_cache()
+
     def state_open(self, state_id: str, **kwargs) -> dict:
         return self.kv_cache_manager.open_state(state_id, **kwargs)
 

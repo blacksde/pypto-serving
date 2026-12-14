@@ -271,6 +271,11 @@ class ServingServer:
         self.app.add_api_route("/internal/kv/timings", self._kv_timings, methods=["GET"])
         self.app.add_api_route("/internal/kv/snapshot", self._kv_snapshot, methods=["GET"])
         self.app.add_api_route("/internal/kv/clear", self._kv_clear, methods=["POST"])
+        self.app.add_api_route(
+            "/internal/kv/request-cache-clear",
+            self._kv_request_cache_clear,
+            methods=["POST"],
+        )
         self.app.add_api_route("/internal/states/open", self._state_open, methods=["POST"])
         self.app.add_api_route("/internal/states/reconcile", self._state_reconcile, methods=["POST"])
         self.app.add_api_route("/internal/states/{state_id}/snapshot", self._state_snapshot, methods=["GET"])
@@ -341,6 +346,18 @@ class ServingServer:
         clear = getattr(self.engine, "clear_kv_cache", None)
         if clear is None:
             return JSONResponse({"enabled": False})
+        return JSONResponse(clear())
+
+    async def _kv_request_cache_clear(self) -> JSONResponse:
+        """Clear native request prefix indexes while preserving StateKV refs.
+
+        This route is intentionally separate from ``/internal/kv/clear`` and
+        is used only by the cache-miss performance replay.  The latter also
+        evicts state-owned pages; this endpoint must leave them attachable.
+        """
+        clear = getattr(self.engine, "clear_request_kv_cache", None)
+        if clear is None:
+            return JSONResponse({"enabled": False}, status_code=404)
         return JSONResponse(clear())
 
     async def _state_open(self, request: StateOpenRequest) -> JSONResponse:

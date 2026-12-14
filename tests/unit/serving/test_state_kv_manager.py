@@ -64,6 +64,42 @@ def test_state_owner_survives_request_release_and_resume():
     assert all(block.ref_cnt == 0 and block.state_ref_cnt == 0 for block in physical)
 
 
+def test_request_cache_clear_preserves_state_owner_for_cache_miss_replay():
+    """The cache-miss experiment must not evict the state-owned physical page."""
+    cache, physical = _resident_cache(blocks=1)
+    tokens = [0, 1]
+    hashes = cache.compute_block_hashes(tokens)
+    cache.open_state("agent-cache-miss")
+    cache.publish_state(
+        "agent-cache-miss",
+        [physical[0].block_id],
+        logical_length=len(tokens),
+        token_ids=tokens,
+        block_hashes=hashes,
+    )
+    cache.release_blocks_by_ids([physical[0].block_id])
+    assert physical[0].state_ref_cnt == 1
+    assert physical[0].block_hash == hashes[0]
+
+    cleared = cache.clear_request_prefix_cache()
+    assert cleared["protocol"] == "boom-kv-request-cache-clear/1"
+    assert cleared["preserved_state_pages"] == 1
+    assert cache.hash_to_block == {}
+    assert physical[0].block_hash is None
+    assert cache.state_snapshot("agent-cache-miss")["status"] == "resident"
+    assert cache.state_snapshot("agent-cache-miss")["block_ids"] == [physical[0].block_id]
+
+    resumed = cache.attach_state_request(
+        "agent-cache-miss",
+        "request-after-native-clear",
+        block_hashes=hashes,
+    )
+    assert resumed["accepted"] is True
+    assert resumed["hit_tokens"] == len(tokens)
+    cache.detach_state_request("request-after-native-clear", resumed["block_ids"])
+    assert physical[0].state_ref_cnt == 1
+
+
 def test_concurrent_resumes_survive_state_eviction_and_release_request_refs():
     cache, physical = _resident_cache(blocks=1)
     cache.open_state("agent-concurrent")

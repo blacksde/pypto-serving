@@ -539,6 +539,58 @@ class KvCacheManager:
             self._group_checkpoints = GroupPrefixCheckpoints()
         return {"event_id": str(self._event_seq), "runtime_epoch": self.runtime_epoch}
 
+    def clear_request_prefix_cache(self) -> dict:
+        """Drop request-level prefix indexes while retaining StateKV owners.
+
+        This is an explicit cache-miss experiment hook.  It removes the
+        native prefix-cache hash/index entries and validation checkpoints, but
+        does not release physical pages held by ``state_ref_cnt``.  A later
+        StateKV attach therefore has to use the durable state mapping while an
+        ordinary request has no native prefix hit.  The normal ``/internal/kv/clear``
+        endpoint remains the destructive clear that evicts state owners too.
+        """
+        # Include every configured cache group in the diagnostic counts.  The
+        # default pool is represented by ``self``; grouped pools are separate
+        # physical page owners and must be accounted for independently.
+        pools = [self, *self._group_pools.values()]
+        with self._event_lock:
+            cleared = sum(
+                sum(1 for block in pool.blocks if block.block_hash is not None)
+                for pool in pools
+            )
+            state_pages = sum(
+                sum(1 for block in pool.blocks if block.state_ref_cnt > 0)
+                for pool in pools
+            )
+            self._event_seq += 1
+            event_id = str(self._event_seq)
+            self._event_buffer.append({
+                "event_id": event_id,
+                "type": "request_cache_clear",
+                "preserve_state": True,
+                "cleared_blocks": cleared,
+                "preserved_state_pages": state_pages,
+            })
+        self.hash_to_block.clear()
+        for block in self.blocks:
+            block.block_hash = None
+        self._external_validation_cache.clear()
+        self._descriptor_validation_cache.clear()
+        for pool in self._group_pools.values():
+            pool.hash_to_block.clear()
+            for block in pool.blocks:
+                block.block_hash = None
+        if self._group_checkpoints is not None:
+            self._group_checkpoints = GroupPrefixCheckpoints()
+        return {
+            "protocol": "boom-kv-request-cache-clear/1",
+            "event_id": event_id,
+            "runtime_epoch": self.runtime_epoch,
+            "cleared_blocks": cleared,
+            "preserved_state_pages": state_pages,
+            "state_kv_enabled": self.enable_state_kv,
+        }
+
     # State-owned KV lifecycle is intentionally exposed through the cache
     # manager so engine/scheduler callers do not reach into allocator
     # internals.  The manager remains a no-op only when the explicit
